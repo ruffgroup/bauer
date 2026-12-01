@@ -1,0 +1,190 @@
+"""Tests for WillingnessToPayModel against the numpy reference in the spec."""
+import unittest
+
+import numpy as np
+import pandas as pd
+import pytensor.tensor as pt
+from scipy.special import logit, expit
+from scipy.stats import norm
+
+from bauer.models import WillingnessToPayModel
+
+PARS = dict(nu_p=1.0, nu_m=0.3, mu_p=0.0, sigma_p=1.5, mu_m=np.log(20), sigma_m=0.6)
+
+
+# --- reference implementation (notes/wtp_bayesian_observer_spec.md) ---------
+def h_ref(x_hat_p, beta_p, nu_p, K_inner=60):
+    z, w = np.polynomial.hermite.hermgauss(K_inner)
+    post_sd = np.sqrt(beta_p) * nu_p
+    x = np.asarray(x_hat_p)[..., None] + np.sqrt(2) * post_sd * z
+    return (w * expit(x)).sum(-1) / np.sqrt(np.pi)
+
+
+def lik_ref(logw, p, m, nu_p, nu_m, mu_p, sigma_p, mu_m, sigma_m, tau=0.0, K=30):
+    beta_p = sigma_p**2 / (sigma_p**2 + nu_p**2)
+    beta_m = sigma_m**2 / (sigma_m**2 + nu_m**2)
+    a_p, b_p = beta_p * logit(p) + (1 - beta_p) * mu_p, beta_p * nu_p
+    a_m = beta_m * np.log(m) + (1 - beta_m) * mu_m + 0.5 * beta_m * nu_m**2
+    s = np.sqrt((beta_m * nu_m)**2 + tau**2)
+    z, w = np.polynomial.hermite.hermgauss(K)
+    nodes = np.asarray(a_p)[..., None] + np.sqrt(2) * np.asarray(b_p)[..., None] * z
+    lh = np.log(h_ref(nodes, beta_p, nu_p))
+    dens = norm.pdf(np.asarray(logw)[..., None] - lh, np.asarray(a_m)[..., None], s)
+    return (w * dens).sum(-1) / np.sqrt(np.pi)
+
+
+def make_model(p, m, logw, lo=1e-6, hi=1e6, **kw):
+    df = pd.DataFrame({'p': p, 'm': m, 'wtp': np.exp(logw), 'order': 'pm'})
+    kw.setdefault('order_specific_noise', False)
+    kw.setdefault('p_lapse', 0.0)
+    return WillingnessToPayModel(df, response_range=(lo, hi),
+                                 p_prior_mu=PARS['mu_p'], p_prior_sd=PARS['sigma_p'],
+                                 m_prior_mu=PARS['mu_m'], m_prior_sd=PARS['sigma_m'], **kw), df
+
+
+def model_logp(model, df, nu_p, nu_m, tau, p_lapse=0.0):
+    pars = {'p_evidence_sd': nu_p, 'm_evidence_sd': nu_m, 'sigma_motor': tau}
+    q = model.trialwise_quantities(logit(df.p.values), np.log(df.m.values),
+                                   np.ones(len(df)), pars, xp=np)
+    n = len(df)
+    args = [pt.as_tensor_variable(np.broadcast_to(v, (n,)).astype(float)) for v in q]
+    args.append(pt.as_tensor_variable(np.full(n, float(p_lapse))))
+    par = model._get_paradigm(df)
+    zeros = np.zeros(n)
+    args += [pt.as_tensor_variable(par.get('grid_lo', zeros)),
+             pt.as_tensor_variable(par.get('grid_hi', zeros))]
+    value = pt.as_tensor_variable(par['log_wtp'])
+    return model._logp_fn()(value, *args).eval()
+
+
+class TestWTPLikelihood(unittest.TestCase):
+
+    def test_matches_reference(self):
+        rng = np.random.default_rng(0)
+        p = rng.uniform(0.05, 0.95, 50)
+        m = rng.choice([7, 10, 14, 20, 28, 40, 56], 50).astype(float)
+        logw = np.log(p * m) + rng.normal(0, 0.5, 50)
+        model, df = make_model(p, m, logw, fit_motor_noise=True)
+        ll = model_logp(model, df, PARS['nu_p'], PARS['nu_m'], 0.2)
+        ref = np.log(lik_ref(logw, p, m, tau=0.2, **PARS))
+        np.testing.assert_allclose(ll, ref, rtol=1e-4, atol=1e-6)
+
+    def test_integrates_to_one(self):
+        for p, m in [(0.1, 50.), (0.5, 20.), (0.85, 30.)]:
+            grid = np.linspace(np.log(p * m) - 6, np.log(p * m) + 6, 4001)
+            model, df = make_model(np.full_like(grid, p), np.full_like(grid, m), grid,
+                                   fit_motor_noise=True)
+            dens = np.exp(model_logp(model, df, PARS['nu_p'], PARS['nu_m'], 0.1))
+            self.assertAlmostEqual(np.trapezoid(dens, grid), 1.0, places=4)
+
+    def test_censored_mass_sums_to_one(self):
+        lo, hi = np.log(0.2), np.log(60.)
+        for p, m in [(0.05, 7.), (0.5, 20.), (0.95, 56.)]:
+            grid = np.linspace(lo, hi, 4001)
+            model, df = make_model(np.full_like(grid, p), np.full_like(grid, m), grid,
+                                   lo=0.2, hi=60., fit_motor_noise=True)
+            ll = np.exp(model_logp(model, df, 1.5, 0.5, 0.4, p_lapse=0.1))
+            total = np.trapezoid(ll[1:-1], grid[1:-1]) + ll[0] + ll[-1]
+            self.assertAlmostEqual(total, 1.0, places=3)
+
+    def test_limit_no_p_noise(self):
+        """nu_p -> 0: log w ~ N(log p + a_m, sqrt(b_m^2 + tau^2))."""
+        p, m, tau = 0.3, 20., 0.2
+        grid = np.linspace(-1, 3.5, 200)
+        model, df = make_model(np.full_like(grid, p), np.full_like(grid, m), grid,
+                               fit_motor_noise=True)
+        ll = model_logp(model, df, 1e-5, PARS['nu_m'], tau)
+        beta_m = PARS['sigma_m']**2 / (PARS['sigma_m']**2 + PARS['nu_m']**2)
+        a_m = beta_m * np.log(m) + (1 - beta_m) * PARS['mu_m'] + 0.5 * beta_m * PARS['nu_m']**2
+        sd = np.sqrt((beta_m * PARS['nu_m'])**2 + tau**2)
+        np.testing.assert_allclose(ll, norm.logpdf(grid, np.log(p) + a_m, sd), atol=1e-4)
+
+    def test_simulation_matches_density(self):
+        p, m, tau = 0.15, 40., 0.1
+        model, df1 = make_model([p], [m], [0.0], fit_motor_noise=True)
+        sim = model.simulate(pd.concat([df1] * 200_000, ignore_index=True),
+                             {'p_evidence_sd': PARS['nu_p'], 'm_evidence_sd': PARS['nu_m'],
+                              'sigma_motor': tau}, random_seed=1)
+        logw = np.log(sim.simulated_wtp.values)
+        hist, edges = np.histogram(logw, bins=60, density=True)
+        centres = 0.5 * (edges[1:] + edges[:-1])
+        ref = lik_ref(centres, p, m, tau=tau, **PARS)
+        self.assertLess(np.abs(hist - ref).max(), 0.02)
+
+    def test_grid_mass_sums_to_one(self):
+        grid = np.round(np.arange(0.2, 60.0001, 0.2), 1)
+        for p, m in [(0.05, 7.), (0.5, 20.), (0.95, 56.)]:
+            model, df = make_model(np.full_like(grid, p), np.full_like(grid, m), np.log(grid),
+                                   response_grid=grid, fit_motor_noise=True)
+            for lapse in (0.0, 0.05):
+                mass = np.exp(model_logp(model, df, 1.5, 0.5, 0.4, p_lapse=lapse))
+                self.assertAlmostEqual(mass.sum(), 1.0, places=6)
+
+    def test_grid_matches_binned_reference_and_simulation(self):
+        grid = np.round(np.arange(0.2, 60.0001, 0.2), 1)
+        p, m, tau = 0.3, 28., 0.15
+        model, df = make_model(np.full_like(grid, p), np.full_like(grid, m), np.log(grid),
+                               response_grid=grid, fit_motor_noise=True)
+        mass = np.exp(model_logp(model, df, PARS['nu_p'], PARS['nu_m'], tau))
+        # reference: integrate the continuous density over each interior bin
+        edges = np.log(0.5 * (grid[1:] + grid[:-1]))
+        fine = np.linspace(edges[20], edges[21], 201)
+        ref = np.trapezoid(lik_ref(fine, p, m, tau=tau, **PARS), fine)
+        self.assertAlmostEqual(mass[21], ref, places=5)
+        sim = model.simulate(pd.concat([df.iloc[:1]] * 200_000, ignore_index=True),
+                             {'p_evidence_sd': PARS['nu_p'], 'm_evidence_sd': PARS['nu_m'],
+                              'sigma_motor': tau}, random_seed=3)
+        self.assertTrue(np.isin(np.round(sim.simulated_wtp, 6), np.round(grid, 6)).all())
+        freq = np.bincount(np.searchsorted(grid, sim.simulated_wtp.round(6) - 1e-9),
+                           minlength=len(grid)) / len(sim)
+        self.assertLess(np.abs(freq - mass).max(), 0.005)
+
+    def test_off_grid_response_raises(self):
+        grid = np.arange(0.2, 60.0001, 0.4)
+        with self.assertRaises(ValueError):
+            make_model([0.5, 0.5], [20., 20.], np.log([0.2, 1.4]), response_grid=grid)[0]\
+                ._get_paradigm(pd.DataFrame({'p': [.5, .5], 'm': [20., 20.], 'wtp': [0.2, 1.2],
+                                             'order': 'pm'}))
+
+    def test_flat_prior_no_shrinkage(self):
+        model, df = make_model([0.1, 0.9], [20., 20.], [0., 0.], p_prior='flat')
+        q = model.trialwise_quantities(logit(df.p.values), np.log(df.m.values), np.ones(2),
+                                       {'p_evidence_sd': 1.0, 'm_evidence_sd': 0.3,
+                                        'sigma_motor': 0.0}, xp=np)
+        np.testing.assert_allclose(q[0], logit(df.p.values))       # a_p
+        np.testing.assert_allclose(q[2], 1.0)                      # posterior SD = nu_p
+
+
+class TestWTPBuild(unittest.TestCase):
+
+    def test_hierarchical_build_and_logp(self):
+        rng = np.random.default_rng(2)
+        n = 60
+        df = pd.DataFrame({'subject': np.repeat([1, 2], n // 2),
+                           'trial': np.tile(np.arange(n // 2), 2),
+                           'p': rng.uniform(0.05, 0.95, n),
+                           'm': rng.choice([7., 14., 28., 56.], n),
+                           'order': rng.choice(['pm', 'mp'], n)})
+        df['wtp'] = np.clip(df.p * df.m * np.exp(rng.normal(0, .4, n)), 0.2, 60.)
+        df.loc[0, 'wtp'] = 0.2
+        df['wtp'] = np.round(df['wtp'] / 0.2) * 0.2
+        df = df.set_index(['subject', 'trial'])
+        grid = np.arange(0.2, 60.0001, 0.2)
+        for kw in [dict(response_range=(0.2, 60.)), dict(response_grid=grid),
+                   dict(response_grid=grid, fit_lapse=True, prior_estimate='fitted'),
+                   dict(response_grid=grid, order_specific_noise=False, p_prior='flat')]:
+            model = WillingnessToPayModel(df, **kw)
+            model.build_estimation_model(df, hierarchical=True)
+            m = model.estimation_model
+            ip = m.initial_point()
+            self.assertTrue(np.isfinite(m.compile_logp()(ip)), kw)
+            grads = m.compile_dlogp()(ip)
+            self.assertTrue(np.all(np.isfinite(grads)), kw)
+        self.assertEqual(set(WillingnessToPayModel(df, fit_lapse=True).free_parameters),
+                         {'p_evidence_sd_first', 'p_evidence_sd_second',
+                          'm_evidence_sd_first', 'm_evidence_sd_second',
+                          'sigma_motor', 'p_lapse'})
+
+
+if __name__ == '__main__':
+    unittest.main()

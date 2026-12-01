@@ -13,6 +13,7 @@ from .magnitude import (
     PowerLawEncodingComparisonModel, PowerLawEncodingComparisonRegressionModel,
 )
 from .reproduction import ReproductionModel, ReproductionRegressionModel
+from .wtp import WillingnessToPayModel, WillingnessToPayRegressionModel
 from .risky_choice import (
     RiskModelProbabilityDistortion, ProspectTheoryModel,
     LossAversionModel, LossAversionRegressionModel,
