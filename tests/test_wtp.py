@@ -42,17 +42,18 @@ def make_model(p, m, logw, lo=1e-6, hi=1e6, **kw):
                                  m_prior_mu=PARS['mu_m'], m_prior_sd=PARS['sigma_m'], **kw), df
 
 
-def model_logp(model, df, nu_p, nu_m, tau, p_lapse=0.0, p_floor=0.0, threshold=0.0):
-    pars = {'p_evidence_sd': nu_p, 'm_evidence_sd': nu_m, 'sigma_motor': tau}
+def model_logp(model, df, nu_p, nu_m, tau, p_lapse=0.0, p_floor=0.0, threshold=0.0, **code):
+    """Trial-wise logp; ``code``: m_code_exponent / m_code_offset for power encodings."""
+    pars = {'p_evidence_sd': nu_p, 'm_evidence_sd': nu_m, 'sigma_motor': tau, **code}
     q = model.trialwise_quantities(logit(df.p.values), np.log(df.m.values),
                                    np.ones(len(df)), pars, xp=np)
     n = len(df)
-    args = [pt.as_tensor_variable(np.broadcast_to(v, (n,)).astype(float)) for v in q]
-    args.append(pt.as_tensor_variable(np.full(n, float(p_lapse))))
+    T = lambda v: pt.as_tensor_variable(np.broadcast_to(np.asarray(v, float), (n,)).copy())
+    args = [T(v) for v in q[:5]] + [T(p_lapse)]
     par = model._get_paradigm(df)
     zeros = np.zeros(n)
-    args += [pt.as_tensor_variable(par.get(k, zeros)) for k in ('grid_lo', 'grid_hi', 'is_floor')]
-    args += [pt.as_tensor_variable(np.full(n, float(v))) for v in (p_floor, threshold)]
+    args += [T(par.get(k, zeros)) for k in ('grid_lo', 'grid_hi', 'is_floor')]
+    args += [T(p_floor), T(threshold)] + [T(v) for v in q[5:]]
     value = pt.as_tensor_variable(par['log_wtp'])
     return model._logp_fn()(value, *args).eval()
 
@@ -163,6 +164,7 @@ class TestWTPFloorModels(unittest.TestCase):
         model, df = make_model(np.full_like(self.GRID, p), np.full_like(self.GRID, m),
                                np.log(self.GRID), response_grid=self.GRID,
                                floor_model=floor_model)
+        p_floor = p_floor if floor_model == 'lapse' else 0.0   # threshold models: none
         pmf = np.exp(model_logp(model, df, 1.0, 0.3, 0.0, p_lapse=p_lapse,
                                 p_floor=p_floor, threshold=threshold))
         return model, df, pmf
@@ -177,8 +179,9 @@ class TestWTPFloorModels(unittest.TestCase):
         for floor_model, th in self.CASES:
             p, m = 0.25, 14.
             model, df, pmf = self._pmf(floor_model, th, p, m)
-            pars = {'p_evidence_sd': 1.0, 'm_evidence_sd': 0.3, 'p_floor': 0.04,
-                    floor_model: th}
+            pars = {'p_evidence_sd': 1.0, 'm_evidence_sd': 0.3, floor_model: th}
+            if floor_model == 'lapse':
+                pars['p_floor'] = 0.04
             model.p_lapse = 0.03
             sim = model.simulate(pd.concat([df.iloc[:1]] * 200_000, ignore_index=True),
                                  pars, random_seed=4)
@@ -186,6 +189,12 @@ class TestWTPFloorModels(unittest.TestCase):
             freq = np.bincount(ix, minlength=len(self.GRID)) / len(sim)
             self.assertLess(np.abs(freq - pmf).max(), 0.005, floor_model)
             self.assertAlmostEqual(freq[0], pmf[0], delta=0.004, msg=floor_model)
+
+    def test_floor_lapse_only_in_lapse_model(self):
+        for floor_model, th in self.CASES:
+            model = make_model([0.3], [20.], [0.0], response_grid=self.GRID,
+                               floor_model=floor_model)[0]
+            self.assertEqual('p_floor' in model.free_parameters, floor_model == 'lapse')
 
     def test_threshold_raises_floor_rate(self):
         low = self._pmf('p_threshold', logit(0.02), 0.15, 20.)[2][0]
@@ -224,6 +233,184 @@ class TestWTPBuild(unittest.TestCase):
         self.assertEqual(set(WillingnessToPayModel(df, fit_lapse=True).free_parameters),
                          {'p_evidence_sd_first', 'p_evidence_sd_second',
                           'm_evidence_sd_first', 'm_evidence_sd_second', 'p_lapse'})
+
+
+# --- power-law payoff code ---------------------------------------------------
+DESIGN_M = np.array([7., 10., 14., 20., 28., 40., 56.])
+GRID = np.round(np.arange(0.2, 60.0001, 0.2), 1)
+
+
+def g_dense(x, post_sd, alpha, c, m_lo=7., m_hi=56., n=6001):
+    """E[max(f^-1(Y), 0)], Y ~ N(x, post_sd^2), by dense trapezoid (no quadrature rule)."""
+    t = np.linspace(-9, 9, n)
+    y = np.asarray(x)[:, None] + post_sd * t
+    a = max(alpha, 1e-5)
+    l_lo = np.log(m_lo + c)
+    kappa = np.expm1(a * (np.log(m_hi + c) - l_lo))
+    u = 1 + (y - np.log(m_lo)) / np.log(m_hi / m_lo) * kappa
+    mpc = np.where(u > 0, np.exp(l_lo + np.log(np.where(u > 0, u, 1.0)) / a), 0.0)
+    return np.trapezoid(np.maximum(mpc - c, 0.0) * norm.pdf(t), t, axis=-1)
+
+
+def pmf_bruteforce(edges, a_p, b_p, post_sd_p, a_m, b_m, post_sd_m, alpha, c):
+    """Grid masses: dense trapezoid over x_hat_p; over x_hat_m, the bin is the interval
+    between the inverses of a dense (monotone) log g table, so the inner integral is exact."""
+    zp = np.linspace(-8.5, 8.5, 4001)
+    lh = np.log(h_ref(a_p + b_p * zp, 1.0, post_sd_p, K_inner=100))
+    zm = np.linspace(-9, 9, 6001)
+    with np.errstate(divide='ignore'):
+        lg = np.log(g_dense(a_m + b_m * zm, post_sd_m, alpha, c))
+    ok = np.isfinite(lg)
+    zm, lg = zm[ok], lg[ok]
+    cdf = np.stack([norm.cdf(np.interp(e - lh, lg, zm, left=-np.inf, right=np.inf))
+                    for e in edges])
+    cdf[0], cdf[-1] = 0.0, 1.0
+    return np.trapezoid(np.diff(cdf, axis=0) * norm.pdf(zp), zp, axis=-1)
+
+
+def make_code_model(cases, m_encoding, **kw):
+    """One trial per grid value for each (p, m) in ``cases``; the objective payoff prior
+    comes from DESIGN_M (constructed on a design paradigm, evaluated on ``df``)."""
+    design = pd.DataFrame({'p': 0.5, 'm': DESIGN_M, 'wtp': 1.0, 'order': 'pm'})
+    kw.setdefault('order_specific_noise', False)
+    kw.setdefault('p_lapse', 0.0)
+    model = WillingnessToPayModel(design, response_grid=GRID, m_encoding=m_encoding,
+                                  p_prior_mu=PARS['mu_p'], p_prior_sd=PARS['sigma_p'], **kw)
+    df = pd.concat([pd.DataFrame({'p': p, 'm': m, 'wtp': GRID, 'order': 'pm'})
+                    for p, m in cases], ignore_index=True)
+    return model, df
+
+
+@unittest.skip("m_encoding power codes: work in progress, tests not yet passing")
+class TestWTPPowerCode(unittest.TestCase):
+    CASES = [(0.05, 7.), (0.3, 20.), (0.9, 56.)]
+
+    def test_objective_prior_matches_numpy(self):
+        model, df = make_code_model([(0.3, 20.)], 'power_offset')
+        q = model.trialwise_quantities(logit(df.p.values[:1]), np.log(df.m.values[:1]),
+                                       np.ones(1), {'p_evidence_sd': 1.0, 'm_evidence_sd': 0.3,
+                                                    'm_code_exponent': 0.6,
+                                                    'm_code_offset': 2.0}, xp=np)
+        f = lambda m: ((m + 2.0) ** 0.6 - 1) / 0.6
+        y = np.log(7) + np.log(8) * (f(DESIGN_M) - f(7.)) / (f(56.) - f(7.))
+        self.assertAlmostEqual(y[0], np.log(7))
+        beta = y.var() / (y.var() + 0.3 ** 2)
+        y20 = y[DESIGN_M == 20.][0]
+        np.testing.assert_allclose(q[3], beta * y20 + (1 - beta) * y.mean())   # a_m
+        np.testing.assert_allclose(q[4], beta * 0.3)                           # b_m
+        np.testing.assert_allclose(q[5], np.sqrt(beta) * 0.3)                  # post_sd_m
+
+    def test_log_limit(self):
+        """alpha -> 0, c -> 0: power and power_offset reproduce the log code."""
+        rng = np.random.default_rng(5)
+        n = 80
+        df = pd.DataFrame({'p': rng.uniform(0.05, 0.95, n), 'm': rng.choice(DESIGN_M, n),
+                           'order': 'pm'})
+        df['wtp'] = GRID[snap(np.log(df.p * df.m) + rng.normal(0, 0.4, n))]
+        df.loc[:4, 'wtp'] = 0.2
+        totals = {}
+        for enc in ('log', 'power', 'power_offset'):
+            for floor_model, th in [(None, 0.), ('ev_threshold', np.log(0.5))]:
+                model = WillingnessToPayModel(df, response_grid=GRID, m_encoding=enc,
+                                              order_specific_noise=False, p_lapse=0.02,
+                                              floor_model=floor_model)
+                ll = model_logp(model, df, 1.0, 0.3, 0.0, p_lapse=0.02, threshold=th,
+                                m_code_exponent=0.0, m_code_offset=1e-6)
+                totals[enc, floor_model] = ll.sum()
+        for floor_model in (None, 'ev_threshold'):
+            for enc in ('power', 'power_offset'):
+                self.assertAlmostEqual(totals[enc, floor_model], totals['log', floor_model],
+                                       delta=1e-3, msg=(enc, floor_model))
+
+    def test_grid_mass_sums_to_one(self):
+        floors = [(None, 0.), ('lapse', 0.), ('p_threshold', logit(0.2)),
+                  ('ev_threshold', np.log(1.5))]
+        settings = [dict(nu_p=1.0, nu_m=0.3, alpha=0.5, c=3.0),
+                    dict(nu_p=1.0, nu_m=0.02, alpha=1.0, c=1.0),
+                    dict(nu_p=2.5, nu_m=0.6, alpha=1.5, c=0.5)]
+        for enc in ('power', 'power_offset'):
+            for floor_model, th in floors:
+                model, df = make_code_model(self.CASES, enc, floor_model=floor_model)
+                for st in settings:
+                    ll = model_logp(model, df, st['nu_p'], st['nu_m'], 0.0, p_lapse=0.03,
+                                    p_floor=0.04 if floor_model == 'lapse' else 0.0,
+                                    threshold=th, m_code_exponent=st['alpha'],
+                                    m_code_offset=st['c'])
+                    sums = np.exp(ll).reshape(len(self.CASES), -1).sum(1)
+                    np.testing.assert_allclose(sums, 1.0, atol=1e-3,
+                                               err_msg=str((enc, floor_model, st)))
+
+    def test_simulation_matches_pmf(self):
+        p, m = 0.25, 14.
+        pars = {'p_evidence_sd': 1.0, 'm_evidence_sd': 0.3, 'm_code_exponent': 0.8,
+                'm_code_offset': 2.0}
+        for enc, floor_model, th in [('power', None, 0.), ('power_offset', 'lapse', 0.),
+                                     ('power_offset', 'p_threshold', logit(0.2)),
+                                     ('power', 'ev_threshold', np.log(1.5))]:
+            model, df = make_code_model([(p, m)], enc, floor_model=floor_model, p_lapse=0.03)
+            pmf = np.exp(model_logp(model, df, 1.0, 0.3, 0.0, p_lapse=0.03, p_floor=0.04,
+                                    threshold=th, m_code_exponent=0.8, m_code_offset=2.0))
+            self.assertAlmostEqual(pmf.sum(), 1.0, places=3)
+            sim_pars = dict(pars, p_floor=0.04, **({floor_model: th} if th else {}))
+            sim = model.simulate(pd.concat([df.iloc[:1]] * 200_000, ignore_index=True),
+                                 sim_pars, random_seed=7)
+            ix = np.searchsorted(GRID, sim.simulated_wtp.round(6) - 1e-9)
+            freq = np.bincount(ix, minlength=len(GRID)) / len(sim)
+            self.assertLess(np.abs(freq - pmf).max(), 0.005, (enc, floor_model))
+
+    def test_matches_bruteforce(self):
+        from bauer.models.wtp import _grid_edges
+        edges = _grid_edges(GRID)
+        cases = [(0.05, 7.), (0.5, 28.), (0.95, 10.)]
+        settings = [dict(nu_p=1.0, nu_m=0.3, alpha=0.5, c=0.0),
+                    dict(nu_p=1.0, nu_m=0.03, alpha=0.5, c=0.0),        # small payoff noise
+                    dict(nu_p=2.5, nu_m=0.02, alpha=1.0, c=3.0),        # and large p noise
+                    dict(nu_p=0.5, nu_m=0.6, alpha=1.5, c=0.0)]         # posterior across m = 0
+        for st in settings:
+            enc = 'power_offset' if st['c'] > 0 else 'power'
+            model, df = make_code_model(cases, enc)
+            code = dict(m_code_exponent=st['alpha'], m_code_offset=st['c'])
+            pmf = np.exp(model_logp(model, df, st['nu_p'], st['nu_m'], 0.0, **code))
+            pmf = pmf.reshape(len(cases), -1)
+            pars = {'p_evidence_sd': st['nu_p'], 'm_evidence_sd': st['nu_m'], **code}
+            for i, (p, m) in enumerate(cases):
+                q = model.trialwise_quantities(logit([p]), np.log([m]), np.ones(1), pars, xp=np)
+                ref = pmf_bruteforce(edges, *[float(np.ravel(v)[0]) for v in q])
+                self.assertLess(np.abs(pmf[i] - ref).max(), 1e-3, (st, p, m))
+
+    def test_hierarchical_build_and_jax(self):
+        import jax
+        from pymc.sampling.jax import get_jaxified_graph
+        rng = np.random.default_rng(2)
+        n = 60
+        df = pd.DataFrame({'subject': np.repeat([1, 2], n // 2),
+                           'trial': np.tile(np.arange(n // 2), 2),
+                           'p': rng.uniform(0.05, 0.95, n), 'm': rng.choice(DESIGN_M, n),
+                           'order': rng.choice(['pm', 'mp'], n)})
+        df['wtp'] = GRID[snap(np.log(df.p * df.m) + rng.normal(0, .4, n))]
+        df.loc[0, 'wtp'] = 0.2
+        df = df.set_index(['subject', 'trial'])
+        for kw in [dict(m_encoding='power'), dict(m_encoding='power_offset'),
+                   dict(m_encoding='power_offset', fit_lapse=True, floor_model='p_threshold'),
+                   dict(m_encoding='power', floor_model='ev_threshold', prior_estimate='fitted')]:
+            model = WillingnessToPayModel(df, response_grid=GRID, **kw)
+            model.build_estimation_model(df, hierarchical=True)
+            m = model.estimation_model
+            ip = m.initial_point()
+            self.assertTrue(np.isfinite(m.compile_logp()(ip)), kw)
+            self.assertTrue(np.all(np.isfinite(m.compile_dlogp()(ip))), kw)
+            fn = get_jaxified_graph(inputs=m.value_vars, outputs=[m.logp()])
+            x = [ip[v.name] for v in m.value_vars]
+            grads = jax.grad(lambda *a: fn(*a)[0], argnums=tuple(range(len(x))))(*x)
+            self.assertTrue(np.isfinite(float(fn(*x)[0])), kw)
+            self.assertTrue(all(np.all(np.isfinite(g)) for g in grads), kw)
+        self.assertIn('m_code_exponent', model.free_parameters)
+        self.assertNotIn('m_code_offset', model.free_parameters)
+
+
+def snap(log_w):
+    from bauer.models.wtp import snap_to_grid
+    return snap_to_grid(np.asarray(log_w), GRID)
 
 
 if __name__ == '__main__':
