@@ -84,6 +84,7 @@ import numpy as np
 import pandas as pd
 import pymc as pm
 import pytensor.tensor as pt
+from pytensor.gradient import zero_grad
 from scipy.special import logsumexp as _logsumexp_np
 
 from ..core import BaseModel, RegressionModel
@@ -97,6 +98,70 @@ def _log_h_pt(x_hat, post_sd, z_inner, logw_inner):
     x = x_hat[..., None] + np.sqrt(2.0) * post_sd[..., None] * z_inner
     log_expit = -pt.softplus(-x)
     return pm.math.logsumexp(logw_inner + log_expit, axis=-1) - _LOG_SQRT_PI
+
+
+def _log_h_and_slope_pt(x, post_sd, z_inner, logw_inner):
+    """log h(x) and d log h / dx, with h(x) = E[expit(X)], X ~ N(x, post_sd^2)."""
+    xx = x[..., None] + np.sqrt(2.0) * post_sd[..., None] * z_inner
+    log_expit = -pt.softplus(-xx)
+    lh = pm.math.logsumexp(logw_inner + log_expit, axis=-1) - _LOG_SQRT_PI
+    ld = pm.math.logsumexp(logw_inner + log_expit - pt.softplus(xx), axis=-1) - _LOG_SQRT_PI
+    return lh, pt.exp(ld - lh)
+
+
+def _rotated_log_mass(a_p, b_p, post_sd, a_m, sd, lo, hi, is_bottom, is_top,
+                      z_rot, logw_rot, z_inner, logw_inner, n_newton=1, x_threshold=None):
+    """log P(lo < log w < hi), log w = log h(x_hat) + a_m + sd * eps.
+
+    (x_hat - a_p) / b_p and eps are independent standard normals. Rotate that
+    plane so that axis u runs along the bin boundary (linearised with the
+    probit approximation of h) and v across it; Gauss-Hermite over u, and for
+    each u solve exactly (Newton) for the boundaries v_lo, v_hi, so that the
+    mass is Phi(v_hi) - Phi(v_lo). The integrand in u is then nearly flat
+    whatever the ratio of sd to b_p, unlike a GH rule over x_hat (which needs
+    many nodes when sd is small). log h is concave, so Newton is monotone.
+    Node placement carries no gradient; the last Newton step gives the
+    implicit-function gradient of the boundaries.
+
+    ``x_threshold``: only count the part of the bin where ``x_hat >= x_threshold``
+    (a hard opt-in threshold on the posterior mean of logit p). With
+    ``x_hat = a_p + b_p (c v - s u)`` and ``c > 0`` that is ``v >= v_th(u)``, so the
+    mass per node is ``Phi(v_hi) - Phi(max(v_lo, v_th))``.
+    """
+    k = 1.0 / pt.sqrt(1.0 + np.pi * post_sd ** 2 / 8.0)
+    e_mid = pt.switch(is_bottom, hi, pt.switch(is_top, lo, 0.5 * (lo + hi)))
+    t0 = pt.minimum(e_mid - a_m, -1e-6)
+    x0 = (t0 - pt.log(-pt.expm1(t0))) / k              # probit inverse of log h
+    g0 = k * -pt.expm1(t0)                               # and its slope
+    A = g0 * b_p
+    r = pt.sqrt(A ** 2 + sd ** 2)
+    c, s = zero_grad(A / r), zero_grad(sd / r)
+    v_lin = zero_grad((-a_m - t0 - g0 * (a_p - x0)) / r)
+    u = np.sqrt(2.0) * z_rot
+
+    def boundary(e):
+        def F(v):
+            x = a_p[:, None] + b_p[:, None] * (c[:, None] * v - s[:, None] * u)
+            lh, g = _log_h_and_slope_pt(x, post_sd[:, None], z_inner, logw_inner)
+            val = lh + a_m[:, None] + sd[:, None] * (s[:, None] * v + c[:, None] * u) - e[:, None]
+            return val, g * b_p[:, None] * c[:, None] + sd[:, None] * s[:, None]
+        v = zero_grad(v_lin + e / r)[:, None] + 0.0 * u
+        for _ in range(n_newton):
+            val, dF = F(v)
+            v = zero_grad(v - val / dF)
+        val, dF = F(v)
+        return v - val / zero_grad(dF)
+
+    v_hi = boundary(pt.switch(is_top, 0.0, hi))
+    v_lo = boundary(pt.switch(is_bottom, 0.0, lo))
+    # open-ended outer bins: put the missing edge 50 SD beyond the other one
+    v_hi = pt.switch(is_top[:, None], pt.maximum(50.0, v_lo + 50.0), v_hi)
+    v_lo = pt.switch(is_bottom[:, None], pt.minimum(-50.0, v_hi - 50.0), v_lo)
+    if x_threshold is not None:
+        v_th = ((x_threshold - a_p) / b_p)[:, None] / c[:, None] + (s / c)[:, None] * u
+        # bins fully below the threshold keep a negligible sliver (finite logs/gradients)
+        v_lo = pt.minimum(pt.maximum(v_lo, v_th), v_hi - 1e-8)
+    return pm.math.logsumexp(logw_rot + _log_std_normal_mass(v_lo, v_hi), axis=-1) - _LOG_SQRT_PI
 
 
 def _log_h_np(x_hat, post_sd, n_nodes=40):
@@ -232,8 +297,19 @@ class WillingnessToPayModel(BaseModel):
         docstring). Requires ``response_grid``. Default None.
     threshold_sd : float
         Softness of the ``'p_threshold'`` opt-out, in logit-p units (fixed).
+        0 (default) = hard threshold, needs ``quadrature='rotated'``; the plain
+        GH rule needs a soft threshold (e.g. 0.25).
+    quadrature : {'rotated', 'gh'}
+        Integration over ``x_hat_p`` and the log-w noise for grid responses.
+        'rotated' (default): GH along the bin boundary with an exact Newton
+        solve across it (``n_nodes_rot`` nodes, ``n_newton`` steps); accurate
+        also when ``beta_m * m_evidence_sd`` is small. 'gh': plain GH over
+        ``x_hat_p`` (``n_nodes_outer``), used anyway for continuous responses
+        and ``floor_model='p_threshold'``.
     n_nodes_outer, n_nodes_inner : int
-        Gauss-Hermite nodes for ``x_hat_p`` and for ``h``.
+        Gauss-Hermite nodes for ``x_hat_p`` (quadrature='gh') and for ``h``.
+    n_nodes_rot, n_newton : int
+        Nodes and Newton steps of the rotated rule.
     """
 
     paradigm_keys = []
@@ -242,8 +318,9 @@ class WillingnessToPayModel(BaseModel):
                  p_prior='gaussian', prior_estimate='objective',
                  p_prior_mu=None, p_prior_sd=None, m_prior_mu=None, m_prior_sd=None,
                  response_grid=None, fit_motor_noise=False, p_lapse=0.05,
-                 fit_lapse=False, floor_model=None, threshold_sd=0.25, censor_tol=1e-6,
-                 n_nodes_outer=30, n_nodes_inner=20,
+                 fit_lapse=False, floor_model=None, threshold_sd=0.0, censor_tol=1e-6,
+                 quadrature='rotated', n_nodes_outer=30, n_nodes_inner=8,
+                 n_nodes_rot=8, n_newton=1,
                  p_col='p', m_col='m', response_col='wtp', order_col='order'):
         if p_prior not in ('gaussian', 'flat'):
             raise ValueError("p_prior must be 'gaussian' or 'flat'")
@@ -263,6 +340,8 @@ class WillingnessToPayModel(BaseModel):
             raise NotImplementedError('floor_model requires a response_grid')
         self.floor_model = floor_model
         self.threshold_sd = float(threshold_sd)
+        if floor_model == 'p_threshold' and quadrature == 'gh' and self.threshold_sd <= 0:
+            raise ValueError("quadrature='gh' needs a soft p-threshold (threshold_sd > 0)")
         self.censor_tol = censor_tol
         self.response_grid = None if response_grid is None else np.asarray(response_grid, float)
         if self.response_grid is not None:
@@ -289,7 +368,11 @@ class WillingnessToPayModel(BaseModel):
         self.response_range = tuple(float(v) for v in response_range)
         self.log_response_range = tuple(np.log(self.response_range))
 
+        if quadrature not in ('rotated', 'gh'):
+            raise ValueError("quadrature must be 'rotated' or 'gh'")
+        self.quadrature = quadrature
         self.n_nodes_outer, self.n_nodes_inner = n_nodes_outer, n_nodes_inner
+        self.n_nodes_rot, self.n_newton = n_nodes_rot, n_newton
         super().__init__(paradigm)
 
     # ------------------------------------------------------------------ setup
@@ -419,6 +502,10 @@ class WillingnessToPayModel(BaseModel):
         if grid:
             floor_model, kappa = self.floor_model, self.threshold_sd
             floor_hi = float(self.grid_edges[1])
+            rotated = self.quadrature == 'rotated'
+            z_r, w_r = np.polynomial.hermite.hermgauss(self.n_nodes_rot)
+            open_lo, open_hi = self.grid_edges[1] - 1.0, self.grid_edges[-2] + 1.0
+            n_newton = self.n_newton
 
             def logp(value, a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, grid_lo, grid_hi,
                      is_floor, p_floor, threshold):
@@ -431,15 +518,25 @@ class WillingnessToPayModel(BaseModel):
                     hi = pt.switch(is_floor[:, None] > 0.5, pt.maximum(hi, th), hi)
                     lo = pt.switch(is_floor[:, None] > 0.5, lo,
                                    pt.minimum(pt.maximum(lo, th), hi - 1e-6))
-                mass = _log_std_normal_mass((lo - mu) / sd, (hi - mu) / sd)
-                if floor_model == 'p_threshold':
+                if rotated:
+                    lo, hi = lo[:, 0], hi[:, 0]
+                    x_th = threshold if floor_model == 'p_threshold' else None
+                    ll_model = _rotated_log_mass(a_p, b_p, post_sd_p, a_m, sd_logw, lo, hi,
+                                                 lo < open_lo, hi > open_hi, z_r, np.log(w_r),
+                                                 z_i, logw_i, n_newton, x_threshold=x_th)
+                    if floor_model == 'p_threshold':
+                        # hard threshold: opted out with probability P(x_hat < threshold)
+                        ll_out = log_ndtr((threshold - a_p) / b_p)
+                        ll_model = pt.switch(is_floor > 0.5, pt.logaddexp(ll_model, ll_out), ll_model)
+                elif floor_model == 'p_threshold':
+                    mass = _log_std_normal_mass((lo - mu) / sd, (hi - mu) / sd)
                     x_hat = a_p[:, None] + np.sqrt(2.0) * b_p[:, None] * z_o
                     z = (x_hat - threshold[:, None]) / kappa
                     ll_in = mix(log_ndtr(z) + mass)
                     ll_out = mix(log_ndtr(-z))
                     ll_model = pt.switch(is_floor > 0.5, pt.logaddexp(ll_in, ll_out), ll_in)
                 else:
-                    ll_model = mix(mass)
+                    ll_model = mix(_log_std_normal_mass((lo - mu) / sd, (hi - mu) / sd))
                 if floor_model is None:
                     return with_lapse(ll_model, p_lapse)
                 # p_floor acts on the non-lapse trials, so the weights always sum to 1
@@ -496,7 +593,10 @@ class WillingnessToPayModel(BaseModel):
         logw = _log_h_np(x_hat_p, post_sd_p) + rng.normal(a_m, sd_logw)
         ix = snap_to_grid(logw, self.response_grid)
         if self.floor_model == 'p_threshold':
-            opt_in = rng.uniform(size=shape) < _ndtr_np((x_hat_p - threshold) / self.threshold_sd)
+            if self.threshold_sd > 0:
+                opt_in = rng.uniform(size=shape) < _ndtr_np((x_hat_p - threshold) / self.threshold_sd)
+            else:
+                opt_in = x_hat_p >= threshold
             ix = np.where(opt_in, ix, 0)
         elif self.floor_model == 'ev_threshold':
             ix = np.where(logw >= threshold, ix, 0)
