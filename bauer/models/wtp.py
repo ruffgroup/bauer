@@ -42,7 +42,20 @@ Generative model (``N(x; mu, sd)`` takes an SD; every scale parameter is an SD)
    report is rounded to the nearest grid value: the likelihood of grid value k
    is the mass of ``log w`` between the midpoints to its neighbours, and the
    outermost bins extend to +-infinity (so censoring is built in).
-6. Lapses: with probability ``p_lapse`` (fixed at 0.05 by default; fitted with
+6. Floor responses (``floor_model``, grid only). The lowest grid value
+   (0.2 in the pilot) doubles as "I don't want this lottery":
+
+   - ``'lapse'``: with probability ``p_floor`` the report is the floor.
+   - ``'p_threshold'``: the observer opts out (reports the floor) when its
+     posterior mean of logit p falls below ``p_threshold``. Soft threshold:
+     ``P(opt in | x_hat_p) = Phi((x_hat_p - p_threshold) / threshold_sd)``,
+     ``threshold_sd`` fixed (default 0.25 logit units). Plus the floor lapse.
+   - ``'ev_threshold'``: the observer opts out when its posterior-mean EV
+     ``w`` is below ``exp(ev_threshold)`` (hard threshold on the latent log w;
+     opted-out mass goes to the floor). Plus the floor lapse.
+
+   Mixture: ``p_lapse * uniform + (1 - p_lapse) * (p_floor * [floor] + (1 - p_floor) * model)``.
+7. Lapses: with probability ``p_lapse`` (fixed at 0.05 by default; fitted with
    ``fit_lapse=True``) the report is uniform over the response scale (each
    grid value equally likely, or uniform on ``(log w_min, log w_max)``).
 
@@ -131,6 +144,11 @@ def simulate_log_wtp(a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, log_lo, log_hi,
     return np.clip(logw, log_lo, log_hi)
 
 
+def _ndtr_np(z):
+    from scipy.special import ndtr
+    return ndtr(z)
+
+
 def _grid_edges(grid):
     """Log-space bin edges (midpoints in natural units) of a response grid.
 
@@ -209,6 +227,11 @@ class WillingnessToPayModel(BaseModel):
         Lapse rate when not fitted (default 0.05). 0 disables lapses.
     fit_lapse : bool
         Fit ``p_lapse`` per subject instead (default False).
+    floor_model : {None, 'lapse', 'p_threshold', 'ev_threshold'}
+        How responses at the lowest grid value are generated (see module
+        docstring). Requires ``response_grid``. Default None.
+    threshold_sd : float
+        Softness of the ``'p_threshold'`` opt-out, in logit-p units (fixed).
     n_nodes_outer, n_nodes_inner : int
         Gauss-Hermite nodes for ``x_hat_p`` and for ``h``.
     """
@@ -219,7 +242,7 @@ class WillingnessToPayModel(BaseModel):
                  p_prior='gaussian', prior_estimate='objective',
                  p_prior_mu=None, p_prior_sd=None, m_prior_mu=None, m_prior_sd=None,
                  response_grid=None, fit_motor_noise=False, p_lapse=0.05,
-                 fit_lapse=False, censor_tol=1e-6,
+                 fit_lapse=False, floor_model=None, threshold_sd=0.25, censor_tol=1e-6,
                  n_nodes_outer=30, n_nodes_inner=20,
                  p_col='p', m_col='m', response_col='wtp', order_col='order'):
         if p_prior not in ('gaussian', 'flat'):
@@ -234,6 +257,12 @@ class WillingnessToPayModel(BaseModel):
         self.fit_motor_noise = fit_motor_noise
         self.fit_lapse = fit_lapse
         self.p_lapse = float(p_lapse)
+        if floor_model not in (None, 'lapse', 'p_threshold', 'ev_threshold'):
+            raise ValueError("floor_model must be None, 'lapse', 'p_threshold' or 'ev_threshold'")
+        if floor_model is not None and response_grid is None:
+            raise NotImplementedError('floor_model requires a response_grid')
+        self.floor_model = floor_model
+        self.threshold_sd = float(threshold_sd)
         self.censor_tol = censor_tol
         self.response_grid = None if response_grid is None else np.asarray(response_grid, float)
         if self.response_grid is not None:
@@ -293,6 +322,17 @@ class WillingnessToPayModel(BaseModel):
         if self.fit_lapse:
             pars['p_lapse'] = {'mu_intercept': logit_np(0.05), 'sigma_intercept': 1.0,
                                'cauchy_sigma_intercept': 1.0, 'transform': 'logistic'}
+        if self.floor_model is not None:
+            pars['p_floor'] = {'mu_intercept': logit_np(0.02), 'sigma_intercept': 1.0,
+                               'cauchy_sigma_intercept': 1.0, 'transform': 'logistic'}
+        if self.floor_model == 'p_threshold':
+            # logit-p units; prior centre p = 0.05, below most of the design
+            pars['p_threshold'] = {'mu_intercept': logit_np(0.05), 'sigma_intercept': 1.0,
+                                   'cauchy_sigma_intercept': 1.0, 'transform': 'identity'}
+        if self.floor_model == 'ev_threshold':
+            # log-WTP units; prior centre w = 0.3
+            pars['ev_threshold'] = {'mu_intercept': np.log(0.3), 'sigma_intercept': 1.0,
+                                    'cauchy_sigma_intercept': 1.0, 'transform': 'identity'}
         return pars
 
     def _p_first(self, paradigm):
@@ -323,6 +363,7 @@ class WillingnessToPayModel(BaseModel):
                 log_wtp = self.log_grid[ix]
                 out['grid_lo'] = self.grid_edges[ix]
                 out['grid_hi'] = self.grid_edges[ix + 1]
+                out['is_floor'] = (ix == 0).astype(float)
             out['log_wtp'] = log_wtp
         return out
 
@@ -376,14 +417,41 @@ class WillingnessToPayModel(BaseModel):
             return pt.logaddexp(pt.log1p(-p_lapse) + ll_model, pt.log(p_lapse) + log_lapse_density)
 
         if grid:
-            def logp(value, a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, grid_lo, grid_hi):
+            floor_model, kappa = self.floor_model, self.threshold_sd
+            floor_hi = float(self.grid_edges[1])
+
+            def logp(value, a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, grid_lo, grid_hi,
+                     is_floor, p_floor, threshold):
                 mu, sd = model_terms(a_p, b_p, post_sd_p, a_m, sd_logw)
-                mass = _log_std_normal_mass((grid_lo[:, None] - mu) / sd,
-                                            (grid_hi[:, None] - mu) / sd)
-                return with_lapse(mix(mass), p_lapse)
+                lo, hi = grid_lo[:, None], grid_hi[:, None]
+                if floor_model == 'ev_threshold':
+                    # opted out below the threshold: floor bin extends up to it,
+                    # bins below it lose their mass (tiny gap keeps logs finite)
+                    th = threshold[:, None]
+                    hi = pt.switch(is_floor[:, None] > 0.5, pt.maximum(hi, th), hi)
+                    lo = pt.switch(is_floor[:, None] > 0.5, lo,
+                                   pt.minimum(pt.maximum(lo, th), hi - 1e-6))
+                mass = _log_std_normal_mass((lo - mu) / sd, (hi - mu) / sd)
+                if floor_model == 'p_threshold':
+                    x_hat = a_p[:, None] + np.sqrt(2.0) * b_p[:, None] * z_o
+                    z = (x_hat - threshold[:, None]) / kappa
+                    ll_in = mix(log_ndtr(z) + mass)
+                    ll_out = mix(log_ndtr(-z))
+                    ll_model = pt.switch(is_floor > 0.5, pt.logaddexp(ll_in, ll_out), ll_in)
+                else:
+                    ll_model = mix(mass)
+                if floor_model is None:
+                    return with_lapse(ll_model, p_lapse)
+                # p_floor acts on the non-lapse trials, so the weights always sum to 1
+                ll_engaged = pt.log1p(-p_floor) + ll_model
+                ll_engaged = pt.switch(is_floor > 0.5, pt.logaddexp(ll_engaged, pt.log(p_floor)),
+                                       ll_engaged)
+                return pt.logaddexp(pt.log1p(-p_lapse) + ll_engaged,
+                                    pt.log(p_lapse) + log_lapse_density)
             return logp
 
-        def logp(value, a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, grid_lo, grid_hi):
+        def logp(value, a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, grid_lo, grid_hi,
+                 is_floor, p_floor, threshold):
             mu, sd = model_terms(a_p, b_p, post_sd_p, a_m, sd_logw)
             y = value[:, None]
             dens = pm.logp(pm.Normal.dist(mu, sd), y)
@@ -403,24 +471,40 @@ class WillingnessToPayModel(BaseModel):
         grid = self.response_grid
 
         def random(a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, grid_lo=None, grid_hi=None,
-                   rng=None, size=None):
+                   is_floor=None, p_floor=0.0, threshold=0.0, rng=None, size=None):
             return self._simulate_trials(a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse,
-                                         rng=rng, size=size)
+                                         p_floor, threshold, rng=rng, size=size)
 
         return random
 
-    def _simulate_trials(self, a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, rng=None, size=None):
+    def _simulate_trials(self, a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, p_floor=0.0,
+                         threshold=0.0, rng=None, size=None):
         """Simulated log-WTP (on the grid when there is one)."""
         rng = np.random.default_rng(rng)
         log_lo, log_hi = self.log_response_range
         if self.response_grid is None:
             return simulate_log_wtp(a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse,
                                     log_lo, log_hi, rng=rng, size=size)
-        logw = simulate_log_wtp(a_p, b_p, post_sd_p, a_m, sd_logw, 0.0,
-                                -np.inf, np.inf, rng=rng, size=size)
+        a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, p_floor, threshold = np.broadcast_arrays(
+            *[np.asarray(v, dtype=float) for v in
+              (a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, p_floor, threshold)])
+        shape = a_p.shape if size is None else tuple(np.atleast_1d(size))
+        args = (a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, p_floor, threshold)
+        a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, p_floor, threshold = [
+            np.broadcast_to(v, shape) for v in args]
+        x_hat_p = rng.normal(a_p, b_p)
+        logw = _log_h_np(x_hat_p, post_sd_p) + rng.normal(a_m, sd_logw)
         ix = snap_to_grid(logw, self.response_grid)
-        lapse = rng.uniform(size=logw.shape) < np.broadcast_to(p_lapse, logw.shape)
-        ix = np.where(lapse, rng.integers(0, len(self.response_grid), size=logw.shape), ix)
+        if self.floor_model == 'p_threshold':
+            opt_in = rng.uniform(size=shape) < _ndtr_np((x_hat_p - threshold) / self.threshold_sd)
+            ix = np.where(opt_in, ix, 0)
+        elif self.floor_model == 'ev_threshold':
+            ix = np.where(logw >= threshold, ix, 0)
+        u = rng.uniform(size=shape)
+        ix = np.where(u < p_lapse, rng.integers(0, len(self.response_grid), size=shape), ix)
+        if self.floor_model is not None:
+            floor = rng.uniform(size=shape) < p_floor
+            ix = np.where((u >= p_lapse) & floor, 0, ix)
         return self.log_grid[ix]
 
     def build_likelihood(self, parameters, save_p_choice=False):
@@ -431,11 +515,17 @@ class WillingnessToPayModel(BaseModel):
         ones = pt.ones(n)
         p_lapse = parameters['p_lapse'] if self.fit_lapse else self.p_lapse
         if self.response_grid is not None:
-            grid_lo, grid_hi = model['grid_lo'], model['grid_hi']
+            grid_lo, grid_hi, is_floor = model['grid_lo'], model['grid_hi'], model['is_floor']
         else:
-            grid_lo = grid_hi = pt.zeros(n)
+            grid_lo = grid_hi = is_floor = pt.zeros(n)
+        p_floor = parameters['p_floor'] if self.floor_model else pt.zeros(n)
+        if self.floor_model in ('p_threshold', 'ev_threshold'):
+            threshold = parameters[self.floor_model]
+        else:
+            threshold = pt.zeros(n)
         pm.CustomDist('ll', a_p * ones, b_p * ones, post_sd_p * ones, a_m * ones,
-                      sd_logw * ones, p_lapse * ones, grid_lo, grid_hi,
+                      sd_logw * ones, p_lapse * ones, grid_lo, grid_hi, is_floor,
+                      p_floor * ones, threshold * ones,
                       logp=self._logp_fn(), random=self._random_fn(),
                       observed=model['log_wtp'])
 
@@ -461,7 +551,11 @@ class WillingnessToPayModel(BaseModel):
         p_first = self._p_first(paradigm).astype(float)
         q = self.trialwise_quantities(logit_p, log_m, p_first, pars, xp=np)
         p_lapse = pars['p_lapse'] if self.fit_lapse else self.p_lapse
-        q = np.broadcast_arrays(*q, p_lapse)
+        p_floor = pars.get('p_floor', 0.0) if self.floor_model else 0.0
+        threshold = 0.0
+        if self.floor_model in ('p_threshold', 'ev_threshold'):
+            threshold = pars[self.floor_model]
+        q = np.broadcast_arrays(*q, p_lapse, p_floor, threshold)
         out = [paradigm.assign(simulated_wtp=np.exp(self._simulate_trials(*q, rng=rng)))
                for _ in range(n_samples)]
         if n_samples == 1:

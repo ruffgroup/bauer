@@ -42,7 +42,7 @@ def make_model(p, m, logw, lo=1e-6, hi=1e6, **kw):
                                  m_prior_mu=PARS['mu_m'], m_prior_sd=PARS['sigma_m'], **kw), df
 
 
-def model_logp(model, df, nu_p, nu_m, tau, p_lapse=0.0):
+def model_logp(model, df, nu_p, nu_m, tau, p_lapse=0.0, p_floor=0.0, threshold=0.0):
     pars = {'p_evidence_sd': nu_p, 'm_evidence_sd': nu_m, 'sigma_motor': tau}
     q = model.trialwise_quantities(logit(df.p.values), np.log(df.m.values),
                                    np.ones(len(df)), pars, xp=np)
@@ -51,8 +51,8 @@ def model_logp(model, df, nu_p, nu_m, tau, p_lapse=0.0):
     args.append(pt.as_tensor_variable(np.full(n, float(p_lapse))))
     par = model._get_paradigm(df)
     zeros = np.zeros(n)
-    args += [pt.as_tensor_variable(par.get('grid_lo', zeros)),
-             pt.as_tensor_variable(par.get('grid_hi', zeros))]
+    args += [pt.as_tensor_variable(par.get(k, zeros)) for k in ('grid_lo', 'grid_hi', 'is_floor')]
+    args += [pt.as_tensor_variable(np.full(n, float(v))) for v in (p_floor, threshold)]
     value = pt.as_tensor_variable(par['log_wtp'])
     return model._logp_fn()(value, *args).eval()
 
@@ -155,6 +155,44 @@ class TestWTPLikelihood(unittest.TestCase):
         np.testing.assert_allclose(q[2], 1.0)                      # posterior SD = nu_p
 
 
+class TestWTPFloorModels(unittest.TestCase):
+    GRID = np.round(np.arange(0.2, 60.0001, 0.2), 1)
+    CASES = [('lapse', 0.0), ('p_threshold', logit(0.2)), ('ev_threshold', np.log(1.5))]
+
+    def _pmf(self, floor_model, threshold, p, m, p_lapse=0.03, p_floor=0.04):
+        model, df = make_model(np.full_like(self.GRID, p), np.full_like(self.GRID, m),
+                               np.log(self.GRID), response_grid=self.GRID,
+                               floor_model=floor_model)
+        pmf = np.exp(model_logp(model, df, 1.0, 0.3, 0.0, p_lapse=p_lapse,
+                                p_floor=p_floor, threshold=threshold))
+        return model, df, pmf
+
+    def test_mass_sums_to_one(self):
+        for floor_model, th in self.CASES:
+            for p, m in [(0.1, 10.), (0.3, 20.), (0.9, 56.)]:
+                pmf = self._pmf(floor_model, th, p, m)[2]
+                self.assertAlmostEqual(pmf.sum(), 1.0, places=5, msg=(floor_model, p, m))
+
+    def test_simulation_matches_pmf(self):
+        for floor_model, th in self.CASES:
+            p, m = 0.25, 14.
+            model, df, pmf = self._pmf(floor_model, th, p, m)
+            pars = {'p_evidence_sd': 1.0, 'm_evidence_sd': 0.3, 'p_floor': 0.04,
+                    floor_model: th}
+            model.p_lapse = 0.03
+            sim = model.simulate(pd.concat([df.iloc[:1]] * 200_000, ignore_index=True),
+                                 pars, random_seed=4)
+            ix = np.searchsorted(self.GRID, sim.simulated_wtp.round(6) - 1e-9)
+            freq = np.bincount(ix, minlength=len(self.GRID)) / len(sim)
+            self.assertLess(np.abs(freq - pmf).max(), 0.005, floor_model)
+            self.assertAlmostEqual(freq[0], pmf[0], delta=0.004, msg=floor_model)
+
+    def test_threshold_raises_floor_rate(self):
+        low = self._pmf('p_threshold', logit(0.02), 0.15, 20.)[2][0]
+        high = self._pmf('p_threshold', logit(0.3), 0.15, 20.)[2][0]
+        self.assertGreater(high, low + 0.3)
+
+
 class TestWTPBuild(unittest.TestCase):
 
     def test_hierarchical_build_and_logp(self):
@@ -172,7 +210,10 @@ class TestWTPBuild(unittest.TestCase):
         grid = np.arange(0.2, 60.0001, 0.2)
         for kw in [dict(response_range=(0.2, 60.)), dict(response_grid=grid),
                    dict(response_grid=grid, fit_lapse=True, prior_estimate='fitted'),
-                   dict(response_grid=grid, order_specific_noise=False, p_prior='flat')]:
+                   dict(response_grid=grid, order_specific_noise=False, p_prior='flat'),
+                   dict(response_grid=grid, fit_lapse=True, floor_model='lapse'),
+                   dict(response_grid=grid, fit_lapse=True, floor_model='p_threshold'),
+                   dict(response_grid=grid, fit_lapse=True, floor_model='ev_threshold')]:
             model = WillingnessToPayModel(df, **kw)
             model.build_estimation_model(df, hierarchical=True)
             m = model.estimation_model
