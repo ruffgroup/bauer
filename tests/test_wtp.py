@@ -182,8 +182,7 @@ class TestWTPBuild(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(grads)), kw)
         self.assertEqual(set(WillingnessToPayModel(df, fit_lapse=True).free_parameters),
                          {'p_evidence_sd_first', 'p_evidence_sd_second',
-                          'm_evidence_sd_first', 'm_evidence_sd_second',
-                          'sigma_motor', 'p_lapse'})
+                          'm_evidence_sd_first', 'm_evidence_sd_second', 'p_lapse'})
 
 
 if __name__ == '__main__':

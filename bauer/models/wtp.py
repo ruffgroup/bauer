@@ -33,7 +33,7 @@ Generative model (``N(x; mu, sd)`` takes an SD; every scale parameter is an SD)
        log w = log h(x_hat_p) + x_hat_m + beta_m nu_m^2 / 2 + motor noise
        h(x) = E[expit(X)],  X ~ N(x, beta_p nu_p^2)   (Gauss-Hermite)
 
-   plus log-space motor noise ``sigma_motor``.
+   plus optional log-space motor noise ``sigma_motor`` (off by default).
 
 5. Response scale. With ``response_grid=None`` responses are continuous and
    bounded to ``response_range = (w_min, w_max)``; reports at a bound are
@@ -203,7 +203,8 @@ class WillingnessToPayModel(BaseModel):
         with censoring at ``response_range``. Observed responses are snapped to
         the grid (an error if any response is not a grid value).
     fit_motor_noise : bool
-        Fit log-space motor noise ``sigma_motor`` (default True).
+        Fit log-space motor noise ``sigma_motor`` (default False: it trades off
+        with ``m_evidence_sd``; response noise is absorbed by the lapse instead).
     p_lapse : float
         Lapse rate when not fitted (default 0.05). 0 disables lapses.
     fit_lapse : bool
@@ -217,7 +218,7 @@ class WillingnessToPayModel(BaseModel):
     def __init__(self, paradigm, response_range=None, order_specific_noise=True,
                  p_prior='gaussian', prior_estimate='objective',
                  p_prior_mu=None, p_prior_sd=None, m_prior_mu=None, m_prior_sd=None,
-                 response_grid=None, fit_motor_noise=True, p_lapse=0.05,
+                 response_grid=None, fit_motor_noise=False, p_lapse=0.05,
                  fit_lapse=False, censor_tol=1e-6,
                  n_nodes_outer=30, n_nodes_inner=20,
                  p_col='p', m_col='m', response_col='wtp', order_col='order'):
