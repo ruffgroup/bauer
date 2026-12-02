@@ -55,8 +55,15 @@ Generative model (``N(x; mu, sd)`` takes an SD; every scale parameter is an SD)
      default; soft with ``threshold_sd > 0``:
      ``P(opt in | x_hat_p) = Phi((x_hat_p - p_threshold) / threshold_sd)``.
    - ``'ev_threshold'``: the observer opts out when its posterior-mean EV
-     ``w`` is below ``exp(ev_threshold)`` (hard threshold on the latent log w;
-     opted-out mass goes to the floor).
+     ``w`` is low: ``P(opt in | log w) = Phi((log w - ev_threshold) / threshold_sd)``
+     on the latent log w (before rounding); opted-out trials report the floor.
+     ``threshold_sd`` (log-WTP units) defaults to 0.3 (fixed; ``fit_threshold_sd``
+     fits it); 0 gives the hard threshold ``log w < ev_threshold``. The hard version
+     switches whole grid bins on and off as the threshold moves, so the likelihood
+     has kinks and many local optima; s = 0.3 spreads the 10-90% opt-in range over
+     a factor ~2.2 in w (+-1.28 s), i.e. across the 2-4 lowest grid bins (0.2 -> 0.4
+     alone spans 0.69 log units), and is of the order of the payoff noise
+     ``beta_m nu_m``, so the opt-out is about as noisy as the valuation itself.
 
    The threshold models have no floor lapse (no ``p_floor``): the floor gets
    mass only from the opt-out and the uniform lapse. Mixture::
@@ -82,6 +89,55 @@ towards the prior gives ``beta`` and hence ``nu``; the spread ``beta nu``
 beyond that is ``sigma_motor``. With fitted priors, ``mu``/``sigma``/``nu`` are
 identified only through the link between slope and spread, and trade off with
 ``sigma_motor``; run parameter recovery before trusting them.
+
+Soft EV threshold: likelihood
+-----------------------------
+Opt-in masses of a bin, ``int_bin p(log w) Phi((log w - theta) / s)``, are computed
+per line of the rotated rule: along a line log w increases in v and is
+interpolated linearly between the two solved bin edges (tangent at the solved edge
+for the open outer bins), so the weight is ``Phi((v - v_theta) / tau)``; the v
+integral is Gauss-Legendre split at ``v_theta`` (exact hard limit as s -> 0). The
+total opt-out mass ``P(log w + s eta < theta)`` (eta an independent normal, folded
+into the payoff noise) is the open bottom bin below theta with the payoff SD
+widened to ``sqrt(sd^2 + s^2)``, computed exactly by the same rotated scheme. With
+``quadrature='gh'`` both are exact per outer node. Masses sum to 1 to ~1e-4
+(rotated; the chord in the wide low-w bins) or ~1e-7 (GH).
+
+Probability-dependent payoff noise (``fit_m_noise_p_exponent``)
+---------------------------------------------------------------
+Khaw, Li & Woodford (2022): an error in the payoff estimate costs in proportion to
+``p_hat^2``, so payoffs are encoded less precisely when the perceived probability is
+low, shrink more toward the payoff prior, and the stake-size effect is steeper at
+low p. Parametric version, with ``kappa = m_noise_p_exponent``::
+
+    nu_m,eff = nu_m (p_hat / 0.5)^-kappa,    p_hat = h(x_hat_p) = E[p | r_p]
+    beta_m(x_hat_p) = sigma_m^2 / (sigma_m^2 + nu_m,eff^2)
+    a_m(x_hat_p) = beta_m log m + (1 - beta_m) mu_m + beta_m nu_m,eff^2 / 2
+    b_m(x_hat_p) = beta_m nu_m,eff,   x_hat_m | x_hat_p ~ N(a_m, b_m)
+
+``nu_m`` is the order-specific payoff SD at ``p_hat = 0.5``: the normalisation keeps
+its meaning (and its prior centre) whatever kappa, and centres ``log p_hat`` on the
+design (p 0.05-0.95), which decorrelates ``log nu_m`` and kappa in
+``log nu_m,eff = log nu_m - kappa (log p_hat - log 0.5)``. The observer knows its own
+precision and decodes with ``nu_m,eff`` (Bayes-consistent). kappa = 0 is the model
+above exactly; kappa = 1 is noise SD ~ 1/p_hat (precision ~ p_hat^2). Identity link,
+prior N(0, 1). The simulator draws ``r_m ~ N(log m, nu_m,eff)`` given the trial's
+``x_hat_p``.
+
+Likelihood: ``log w = mu(x_hat_p) + sd(x_hat_p) eps`` with mean and SD depending on
+x_hat_p, so the bin edges in the standardised (x_hat_p, eps) plane are curves
+``eps_b(z) = (e - mu(z)) / sd(z)``. :func:`_rotated_log_mass_pdn` linearises at the
+design point (edge point nearest the origin), tilts the lines so that each crosses
+an edge once (``F`` is always increasing in eps, not always in x_hat_p), confines
+roots to a window and uses a bracketed Newton solve (12 GH nodes, 2 Newton steps by
+default). Accuracy against a dense 2D reference (max abs pmf error over the grid):
+<= 2e-4 for |kappa| <= 1 across nu_p in [0.5, 2.5], nu_m in [0.05, 0.6] and the
+design's (p, m) corners, except kappa = -1 with nu_m = 0.05 at (p 0.06, m 56)
+(1.7e-3); at kappa = 1.5 up to ~1e-2 at (p 0.05, m 7), worse beyond. There the
+edge is L-shaped (steep where beta_m -> 0 makes sd tiny, flat where beta_m is
+moderate) and no single family of parallel lines resolves the bend; raising
+``n_nodes_rot`` helps partly. Log payoff code only; works with motor noise,
+continuous responses and every floor model.
 
 Payoff code (``m_encoding``)
 ----------------------------
@@ -158,8 +214,56 @@ def _log_h_and_slope_pt(x, post_sd, z_inner, logw_inner):
     return lh, pt.exp(ld - lh)
 
 
+_GL_SOFT = np.polynomial.legendre.leggauss(6)
+_LOG_SQRT_2PI = 0.5 * np.log(2 * np.pi)
+
+
+def _log_line_mass_soft(v_lo, v_hi, v_th, tau, v_max=8.0):
+    """Soft opt-in along a line: log ``int_{v_lo}^{v_hi} phi(v) Phi((v - v_th) / tau) dv``.
+
+    v is a standard normal coordinate along which log w increases, linearly between
+    the bin edges (``v_th``: where that line reaches the threshold; ``tau = s / slope``),
+    so ``Phi((v - v_th) / tau) = P(opt in | log w)``. Gauss-Legendre (6 nodes) on the
+    sub-intervals between the sorted split points ``v_th``, ``v_th +- 6 tau``, 0 and
+    +-3: max abs error ~1e-5 for tau in [0.01, 20], and tau -> 0 is the hard threshold.
+    Shapes broadcast.
+    """
+    t, w = _GL_SOFT
+    a = pt.clip(v_lo, -v_max, v_max)
+    b = pt.maximum(pt.clip(v_hi, -v_max, v_max), a)
+    zero = 0.0 * v_th
+    inner = [v_th, v_th - 6.0 * tau, v_th + 6.0 * tau, zero, zero - 3.0, zero + 3.0]
+    pts = pt.sort(pt.stack([a, b] + [pt.clip(p, a, b) for p in inner], axis=-1), axis=-1)
+    lo_, hi_ = pts[..., :-1, None], pts[..., 1:, None]
+    half = 0.5 * (hi_ - lo_)
+    x = lo_ + half * (t + 1.0)
+    terms = (pt.log(pt.maximum(half, 1e-300)) + np.log(w) - 0.5 * x ** 2 - _LOG_SQRT_2PI
+             + log_ndtr((x - v_th[..., None, None]) / tau[..., None, None]))
+    return _lse(pt.concatenate([terms[..., i, :] for i in range(7)], axis=-1))
+
+
+def _soft_chord(v_lo, v_hi, d_lo, d_hi, lo, hi, is_bottom, is_top, theta, s_th, v_max):
+    """(v_th, tau) on each line from the chord of log w between the two bin edges
+    (``lo`` at ``v_lo``, ``hi`` at ``v_hi``); an open edge is replaced by the tangent at
+    the other edge (``d_*`` = d log w / dv there), evaluated at ``-+v_max``."""
+    v_lo = pt.switch(is_bottom, -v_max, v_lo)
+    v_hi = pt.switch(is_top, v_max, v_hi)
+    y_lo = pt.switch(is_bottom, hi + d_hi * (v_lo - v_hi), lo)
+    y_hi = pt.switch(is_top, lo + d_lo * (v_hi - v_lo), hi)
+    slope = pt.maximum((y_hi - y_lo) / pt.maximum(v_hi - v_lo, 1e-12), 1e-12)
+    return v_lo + (theta - y_lo) / slope, s_th / slope
+
+
+def _soft_log_mass(ll_lines, logw_rot, is_floor, ll_out):
+    """Average the per-line opt-in masses over the GH rule; floor trials add the
+    total opt-out mass ``ll_out``."""
+    ll_in = _lse(logw_rot + ll_lines) - _LOG_SQRT_PI
+    return pt.switch(is_floor, pt.logaddexp(ll_in, ll_out), ll_in)
+
+
 def _rotated_log_mass(a_p, b_p, post_sd, a_m, sd, lo, hi, is_bottom, is_top,
-                      z_rot, logw_rot, z_inner, logw_inner, n_newton=1, x_threshold=None):
+                      z_rot, logw_rot, z_inner, logw_inner, n_newton=1, x_threshold=None,
+                      soft=None):
     """log P(lo < log w < hi), log w = log h(x_hat) + a_m + sd * eps.
 
     (x_hat - a_p) / b_p and eps are independent standard normals. Rotate that
@@ -176,6 +280,12 @@ def _rotated_log_mass(a_p, b_p, post_sd, a_m, sd, lo, hi, is_bottom, is_top,
     (a hard opt-in threshold on the posterior mean of logit p). With
     ``x_hat = a_p + b_p (c v - s u)`` and ``c > 0`` that is ``v >= v_th(u)``, so the
     mass per node is ``Phi(v_hi) - Phi(max(v_lo, v_th))``.
+
+    ``soft = (theta, s, is_floor)``: soft opt-out on the latent log w (``floor_model=
+    'ev_threshold'`` with ``threshold_sd = s > 0``). In-bin opt-in masses per line with
+    log w linear between the solved edges (:func:`_log_line_mass_soft`); the total
+    opt-out mass ``P(log w + s eta < theta)`` exactly, as the open bottom bin below
+    theta with the payoff SD widened to ``sqrt(sd^2 + s^2)``.
     """
     k = 1.0 / pt.sqrt(1.0 + np.pi * post_sd ** 2 / 8.0)
     e_mid = pt.switch(is_bottom, hi, pt.switch(is_top, lo, 0.5 * (lo + hi)))
@@ -199,10 +309,23 @@ def _rotated_log_mass(a_p, b_p, post_sd, a_m, sd, lo, hi, is_bottom, is_top,
             val, dF = F(v)
             v = zero_grad(v - val / dF)
         val, dF = F(v)
-        return v - val / zero_grad(dF)
+        return v - val / zero_grad(dF), dF
 
-    v_hi = boundary(pt.switch(is_top, 0.0, hi))
-    v_lo = boundary(pt.switch(is_bottom, 0.0, lo))
+    v_hi = boundary(pt.switch(is_top, 0.0, hi))[0]
+    v_lo = boundary(pt.switch(is_bottom, 0.0, lo))[0]
+    if soft is not None:
+        theta, s_th, is_floor = soft
+        v_lo, d_lo = boundary(pt.switch(is_bottom, 0.0, lo))
+        v_hi, d_hi = boundary(pt.switch(is_top, 0.0, hi))
+        col = lambda v: v[:, None]
+        v_t, tau = _soft_chord(v_lo, v_hi, d_lo, d_hi, col(lo), col(hi), col(is_bottom),
+                               col(is_top), col(theta), col(s_th), 8.0)
+        ll_lines = _log_line_mass_soft(pt.switch(col(is_bottom), -8.0, v_lo),
+                                       pt.switch(col(is_top), 8.0, v_hi), v_t, tau)
+        ll_out = _rotated_log_mass(a_p, b_p, post_sd, a_m, pt.sqrt(sd ** 2 + s_th ** 2),
+                                   theta - 1.0, theta, pt.ge(theta, theta), pt.lt(theta, theta),
+                                   z_rot, logw_rot, z_inner, logw_inner, n_newton)
+        return _soft_log_mass(ll_lines, logw_rot, is_floor, ll_out)
     # open-ended outer bins: put the missing edge 50 SD beyond the other one
     v_hi = pt.switch(is_top[:, None], pt.maximum(50.0, v_lo + 50.0), v_hi)
     v_lo = pt.switch(is_bottom[:, None], pt.minimum(-50.0, v_hi - 50.0), v_lo)
@@ -395,6 +518,176 @@ def _rotated_log_mass_code(a_p, b_p, post_sd, a_m, b_m, log_g, lo, hi, is_bottom
     return _lse(logw_rot + _log_std_normal_mass(v_lo, v_hi)) - _LOG_SQRT_PI
 
 
+# ------------------------------------------- probability-dependent payoff noise
+_LOG_P_REF = np.log(0.5)
+_EV_THRESHOLD_SD = 0.3     # default softness of the EV opt-out (log-WTP units)   # nu_m,eff = nu_m at perceived probability 0.5
+
+
+def _payoff_terms_pdn(log_h, log_m, m_mu, m_sd, nu_m, kappa, sigma_motor, xp=pt,
+                      slope=False):
+    """Payoff side of log w given the perceived probability ``p_hat = h(x_hat_p)``.
+
+    ``nu_eff = nu_m (p_hat / 0.5)^-kappa``, ``beta = m_sd^2 / (m_sd^2 + nu_eff^2)``::
+
+        a_m = m_mu + beta (log m - m_mu) + m_sd^2 (1 - beta) / 2     (last term = beta nu_eff^2 / 2)
+        b_m = beta nu_eff = m_sd sqrt(beta (1 - beta)),   sd = sqrt(b_m^2 + sigma_motor^2)
+
+    computed from ``lr = log(m_sd^2 / nu_eff^2)`` with softplus, so beta -> 0 or 1 stays
+    finite. Returns ``(a_m, sd, beta, log_nu_eff)``; ``slope=True``: ``(a_m, sd,
+    d a_m / d log h, d sd / d log h)`` (``d log nu_eff / d log h = -kappa``).
+    """
+    sp = pt.softplus if xp is pt else (lambda v: np.logaddexp(0.0, v))
+    log_nu = xp.log(nu_m) - kappa * (log_h - _LOG_P_REF)
+    lr = 2.0 * (xp.log(m_sd) - log_nu)
+    beta, one_m = xp.exp(-sp(-lr)), xp.exp(-sp(lr))
+    a_m = m_mu + beta * (log_m - m_mu) + 0.5 * m_sd ** 2 * one_m
+    b_m = m_sd * xp.exp(0.5 * lr - sp(lr))
+    sd = xp.sqrt(b_m ** 2 + sigma_motor ** 2)
+    if not slope:
+        return a_m, sd, beta, log_nu
+    da = 2.0 * kappa * beta * one_m * (log_m - m_mu - 0.5 * m_sd ** 2)
+    dsd = -kappa * (2.0 * beta - 1.0) * b_m ** 2 / sd
+    return a_m, sd, da, dsd
+
+
+def _rotated_log_mass_pdn(a_p, b_p, post_sd, payoff, lo, hi, is_bottom, is_top,
+                          z_rot, logw_rot, z_inner, logw_inner, n_newton=2,
+                          x_threshold=None, max_step=4.0, v_max=6.5, scan_radius=8.0,
+                          n_scan=33, tilt_margin=1.5, soft=None):
+    """log P(lo < log w < hi), log w = log h(x_hat) + a_m(x_hat) + sd(x_hat) eps.
+
+    :func:`_rotated_log_mass` with probability-dependent payoff noise: the payoff
+    mean and SD depend on ``x_hat`` through the perceived probability, ``payoff(lh,
+    slope=True) -> (a_m, sd, d a_m / d log h, d sd / d log h)`` (per-trial parameters
+    broadcast over ``lh`` of shape (N,) or (N, K)). In the standardised plane
+    ``z = (x_hat - a_p) / b_p``, ``eps`` the bin edge e is the curve ``F = 0``::
+
+        F(z, eps) = log h(x_hat) + a_m(x_hat) + sd(x_hat) eps - e
+        dF/dz = b_p (log h)' H,  H = 1 + a_m' + sd' eps,   dF/deps = sd > 0   (' = d / d log h)
+
+    F is increasing in eps for every z, so the edge is the graph
+    ``eps_b(z) = (e - mu(z)) / sd(z)``, ``mu = log h + a_m``.
+
+    1. Linearisation at the design point. Scan ``z`` on ``n_scan`` points in
+       ``[-R, R]`` (``R = scan_radius``), take the point of the bin-centre edge
+       closest to the origin, ``min_z z^2 + eps_b(z)^2`` (grid argmin + one parabola
+       step), and rotate so that the lines (``z = c v - s u``, ``eps = s v + c u``)
+       cross the edge at right angles there: ``(c, s) ~ (dF/dz, sd)``. With kappa != 0
+       sd changes several-fold across x_hat, so the bin-centre crossing at eps = 0
+       (used for the log code) can sit far from where the bin's mass lies.
+    2. Monotonicity tilt. A line crosses an edge once iff ``dF/dv = c dF/dz + s sd > 0``
+       at every crossing, i.e. ``s / c > -dF/dz / sd`` at the edge points. This fails where
+       H < 0: where better-perceived p increases shrinkage more than it raises log h
+       (small payoffs with kappa > 0, large with kappa < 0), or through the
+       ``sd' eps`` term. The scan evaluates the bound at the edge points within R of
+       the origin, and the lines are tilted towards eps (along which F always
+       increases) until ``s / c >= tilt_margin * max bound``; ``dF/dz`` is floored at
+       ``0.02 sd`` so that c > 0 (needed for ``x_threshold``).
+    3. Window. Roots are confined to ``|v| <= v_max`` (outside it the line carries
+       < 1e-10 mass); open bins end at +-v_max. Edge points farther than R from the
+       origin lie at ``|v| > sqrt(R^2 - u^2) > v_max`` for the GH nodes in use, so
+       folds out there cannot be picked up as a wrong root.
+    4. Newton (``n_newton`` steps) in the bracket [-v_max, v_max] with step clipping and
+       bisection fallback, as in :func:`_rotated_log_mass_code`. The last step gives the
+       implicit-function gradient; node placement carries none.
+
+    Exact up to the GH rule in u. That rule converges slowly where the edge bends
+    sharply (an L-shaped edge: steep where sd is tiny because beta -> 0, flat where
+    beta is moderate), which happens for |kappa| >= ~1.5 at the corners of the design.
+    See the module docstring for the accuracy envelope.
+
+    ``soft = (theta, s, is_floor)``: soft EV opt-out, as in :func:`_rotated_log_mass`
+    (the opt-out mass from the same scheme with the widened payoff SD).
+    """
+    col = lambda v: v[:, None]
+    e_mid = pt.switch(is_bottom, hi, pt.switch(is_top, lo, 0.5 * (lo + hi)))
+    R, V = scan_radius, v_max
+    zg = np.linspace(-R, R, n_scan)
+    hz = zg[1] - zg[0]
+    lh_g, gp_g = _log_h_and_slope_pt(col(a_p) + col(b_p) * zg, col(post_sd), z_inner, logw_inner)
+    am_g, sd_g, da_g, dsd_g = payoff(lh_g, slope=True)
+    mu_g = zero_grad(lh_g + am_g)
+    sd_g, gp_g, da_g, dsd_g = [zero_grad(t) for t in (sd_g, gp_g, da_g, dsd_g)]
+    # 1. design point of the bin-centre edge
+    q = zg ** 2 + ((col(e_mid) - mu_g) / sd_g) ** 2
+    j = pt.clip(pt.argmin(q, axis=-1), 1, n_scan - 2)
+    idx = np.arange(n_scan)
+    pick = lambda t, jj: pt.sum(t * pt.eq(idx, col(jj)), axis=-1)
+    q0, q1, q2 = pick(q, j - 1), pick(q, j), pick(q, j + 1)
+    den = q0 - 2.0 * q1 + q2
+    step = pt.switch(den > 0, 0.5 * hz * (q0 - q2) / pt.maximum(den, 1e-300), 0.0)
+    zs = zero_grad(pick(pt.ones_like(q) * zg, j) + pt.clip(step, -hz, hz))
+    lh_s, gp_s = _log_h_and_slope_pt(a_p + b_p * zs, post_sd, z_inner, logw_inner)
+    am_s, sd_s, da_s, dsd_s = [zero_grad(t) for t in payoff(lh_s, slope=True)]
+    lh_s, gp_s = zero_grad(lh_s), zero_grad(gp_s)
+    es = (e_mid - lh_s - am_s) / sd_s
+    dz = b_p * gp_s * (1.0 + da_s + dsd_s * es)
+    # 2. monotonicity tilt from the edge points of both (finite) edges within R
+    T = 0.0 * a_p
+    for e, is_open in ((lo, is_bottom), (hi, is_top)):
+        eb = (col(e) - mu_g) / sd_g
+        dFz = col(b_p) * gp_g * (1.0 + da_g + dsd_g * eb)
+        ok = (zg ** 2 + eb ** 2 <= R ** 2) & ~col(is_open)
+        T = pt.maximum(T, pt.max(pt.switch(ok, pt.maximum(-dFz, 0.0) / sd_g, 0.0), axis=-1))
+    dz = pt.maximum(dz, 0.02 * sd_s)
+    dz = zero_grad(dz / pt.maximum(1.0, tilt_margin * T * dz / sd_s))
+    r = pt.sqrt(dz ** 2 + sd_s ** 2)
+    c, s = zero_grad(dz / r), zero_grad(sd_s / r)
+    v_base = zero_grad((dz * zs + sd_s * es - e_mid) / r)   # v0(e) = v_base + e / r
+    u = np.sqrt(2.0) * z_rot
+
+    def F(v, e):
+        eps = col(s) * v + col(c) * u
+        x = col(a_p) + col(b_p) * (col(c) * v - col(s) * u)
+        lh, gp = _log_h_and_slope_pt(x, col(post_sd), z_inner, logw_inner)
+        a_m, sd, da, dsd = payoff(lh, slope=True)
+        dF = col(b_p * c) * gp * (1.0 + da + dsd * eps) + col(s) * sd
+        return lh + a_m + sd * eps - col(e), pt.maximum(dF, 1e-12)
+
+    def boundary(e):
+        v = pt.clip(zero_grad(v_base + e / r), -V, V)[:, None] + 0.0 * u
+        v_left, v_right = 0.0 * v - V, 0.0 * v + V
+        for _ in range(n_newton):
+            val, dF = F(v, e)
+            neg = val < 0
+            v_left = pt.switch(neg, pt.maximum(v_left, v), v_left)
+            v_right = pt.switch(neg, v_right, pt.minimum(v_right, v))
+            cand = v + pt.clip(-val / dF, -max_step, max_step)
+            inside = (cand >= v_left) & (cand <= v_right)
+            v = zero_grad(pt.switch(inside, cand, 0.5 * (v_left + v_right)))
+        val, dF = F(v, e)
+        return pt.clip(v - val / zero_grad(dF), -V, V), dF
+
+    v_hi, d_hi = boundary(pt.switch(is_top, 0.0, hi))
+    v_lo, d_lo = boundary(pt.switch(is_bottom, 0.0, lo))
+    v_hi = pt.switch(col(is_top), V, v_hi)
+    v_lo = pt.switch(col(is_bottom), -V, v_lo)
+    if soft is not None:
+        theta, s_th, is_floor = soft
+        v_t, tau = _soft_chord(v_lo, v_hi, d_lo, d_hi, col(lo), col(hi), col(is_bottom),
+                               col(is_top), col(theta), col(s_th), V)
+        ll_lines = _log_line_mass_soft(v_lo, v_hi, v_t, tau)
+
+        def payoff_wide(lh, slope=False):
+            out = payoff(lh, slope=slope)
+            s2 = (s_th if lh.ndim == 1 else col(s_th)) ** 2
+            sd_w = pt.sqrt(out[1] ** 2 + s2)
+            if not slope:
+                return (out[0], sd_w) + tuple(out[2:])
+            return out[0], sd_w, out[2], out[3] * out[1] / sd_w
+        ll_out = _rotated_log_mass_pdn(
+            a_p, b_p, post_sd, payoff_wide, theta - 1.0, theta, pt.ge(theta, theta),
+            pt.lt(theta, theta), z_rot, logw_rot, z_inner, logw_inner, n_newton=n_newton,
+            max_step=max_step, v_max=v_max, scan_radius=scan_radius, n_scan=n_scan,
+            tilt_margin=tilt_margin)
+        return _soft_log_mass(ll_lines, logw_rot, is_floor, ll_out)
+    if x_threshold is not None:
+        v_th = col((x_threshold - a_p) / b_p) / col(c) + col(s / c) * u
+        v_lo = pt.maximum(v_lo, v_th)
+    v_lo = pt.minimum(v_lo, v_hi - 1e-8)
+    return _lse(logw_rot + _log_std_normal_mass(v_lo, v_hi)) - _LOG_SQRT_PI
+
+
 def _log_h_np(x_hat, post_sd, n_nodes=40):
     z, w = np.polynomial.hermite.hermgauss(n_nodes)
     x = np.asarray(x_hat)[..., None] + np.sqrt(2.0) * np.asarray(post_sd)[..., None] * z
@@ -526,10 +819,15 @@ class WillingnessToPayModel(BaseModel):
     floor_model : {None, 'lapse', 'p_threshold', 'ev_threshold'}
         How responses at the lowest grid value are generated (see module
         docstring). Requires ``response_grid``. Default None.
-    threshold_sd : float
-        Softness of the ``'p_threshold'`` opt-out, in logit-p units (fixed).
-        0 (default) = hard threshold, needs ``quadrature='rotated'``; the plain
-        GH rule needs a soft threshold (e.g. 0.25).
+    threshold_sd : float or None
+        Softness of the threshold opt-out (0 = hard). ``'p_threshold'``: in logit-p
+        units, default 0 (hard; needs ``quadrature='rotated'``, the plain GH rule
+        needs a soft threshold, e.g. 0.25). ``'ev_threshold'``: in log-WTP units,
+        ``P(opt in | log w) = Phi((log w - ev_threshold) / threshold_sd)``, default 0.3
+        (see module docstring); 0 gives the hard threshold.
+    fit_threshold_sd : bool
+        Fit ``threshold_sd`` per subject (``'ev_threshold'`` only; softplus, prior
+        centred on 0.3). Default False.
     quadrature : {'rotated', 'gh'}
         Integration over ``x_hat_p`` and the log-w noise for grid responses.
         'rotated' (default): GH along the bin boundary with an exact Newton
@@ -540,14 +838,21 @@ class WillingnessToPayModel(BaseModel):
     n_nodes_outer, n_nodes_inner : int
         Gauss-Hermite nodes for ``x_hat_p`` (quadrature='gh') and for ``h``.
     n_nodes_rot, n_newton : int
-        Nodes and Newton steps of the rotated rule (``n_newton`` default: 1 for
-        the log code, 2 for the power codes).
+        Nodes and Newton steps of the rotated rule (defaults: 8 nodes, 12 with
+        probability-dependent payoff noise; ``n_newton`` 1 for the log code, 2 for
+        the power codes and probability-dependent payoff noise).
     m_encoding : {'log', 'power', 'power_offset'}
         Code of the payoff channel (see module docstring). 'power' adds
         ``m_code_exponent`` (alpha), 'power_offset' also ``m_code_offset`` (c, dots).
         The power codes need a ``response_grid`` and no motor noise.
     n_nodes_m_inner : int
         Gauss-Legendre nodes for ``E[m | r_m]`` under the power codes (default 20).
+    fit_m_noise_p_exponent : bool
+        Fit ``m_noise_p_exponent`` (kappa) per subject: payoff noise that depends on
+        the perceived probability, ``nu_m,eff = nu_m (p_hat / 0.5)^-kappa`` (see module
+        docstring). Default False. Log payoff code only.
+    m_noise_p_exponent : float
+        kappa when not fitted (default 0: payoff noise independent of p).
     """
 
     paradigm_keys = []
@@ -556,9 +861,11 @@ class WillingnessToPayModel(BaseModel):
                  p_prior='gaussian', prior_estimate='objective',
                  p_prior_mu=None, p_prior_sd=None, m_prior_mu=None, m_prior_sd=None,
                  response_grid=None, fit_motor_noise=False, p_lapse=0.05,
-                 fit_lapse=False, floor_model=None, threshold_sd=0.0, censor_tol=1e-6,
+                 fit_lapse=False, floor_model=None, threshold_sd=None, fit_threshold_sd=False,
+                 censor_tol=1e-6,
                  quadrature='rotated', n_nodes_outer=30, n_nodes_inner=8,
-                 n_nodes_rot=8, n_newton=None, m_encoding='log', n_nodes_m_inner=20,
+                 n_nodes_rot=None, n_newton=None, m_encoding='log', n_nodes_m_inner=20,
+                 fit_m_noise_p_exponent=False, m_noise_p_exponent=0.0,
                  p_col='p', m_col='m', response_col='wtp', order_col='order'):
         if p_prior not in ('gaussian', 'flat'):
             raise ValueError("p_prior must be 'gaussian' or 'flat'")
@@ -574,6 +881,13 @@ class WillingnessToPayModel(BaseModel):
             if fit_motor_noise:
                 raise NotImplementedError(f"m_encoding={m_encoding!r} has no motor noise "
                                           "(the payoff term is not Gaussian in log w)")
+        self.fit_m_noise_p_exponent = fit_m_noise_p_exponent
+        self.m_noise_p_exponent = float(m_noise_p_exponent)
+        # payoff noise depends on the perceived probability (kappa fitted or fixed != 0)
+        self.p_dependent_m_noise = fit_m_noise_p_exponent or self.m_noise_p_exponent != 0.0
+        if self.p_dependent_m_noise and m_encoding != 'log':
+            raise NotImplementedError('probability-dependent payoff noise is implemented for '
+                                      "m_encoding='log' only")
         self.p_col, self.m_col = p_col, m_col
         self.response_col, self.order_col = response_col, order_col
         self.order_specific_noise = order_specific_noise
@@ -590,7 +904,19 @@ class WillingnessToPayModel(BaseModel):
         # only the 'lapse' floor model has a floor lapse (p_floor); the threshold
         # models put mass on the floor through the opt-out and the uniform lapse
         self.floor_lapse = floor_model == 'lapse'
+        if threshold_sd is None:
+            threshold_sd = _EV_THRESHOLD_SD if floor_model == 'ev_threshold' else 0.0
         self.threshold_sd = float(threshold_sd)
+        if fit_threshold_sd and floor_model != 'ev_threshold':
+            raise NotImplementedError("fit_threshold_sd needs floor_model='ev_threshold'")
+        self.fit_threshold_sd = fit_threshold_sd
+        # soft EV opt-out (threshold_sd > 0 or fitted)
+        self.soft_ev = floor_model == 'ev_threshold' and (fit_threshold_sd or self.threshold_sd > 0)
+        if self.soft_ev and m_encoding != 'log':
+            raise NotImplementedError("a soft 'ev_threshold' is implemented for m_encoding='log' "
+                                      'only (pass threshold_sd=0)')
+        if self.soft_ev and self.threshold_sd <= 0:
+            self.threshold_sd = _EV_THRESHOLD_SD    # used only as the simulator default
         if floor_model == 'p_threshold' and quadrature == 'gh' and self.threshold_sd <= 0:
             raise ValueError("quadrature='gh' needs a soft p-threshold (threshold_sd > 0)")
         self.censor_tol = censor_tol
@@ -633,7 +959,9 @@ class WillingnessToPayModel(BaseModel):
         self.quadrature = quadrature
         self.n_nodes_outer, self.n_nodes_inner = n_nodes_outer, n_nodes_inner
         if n_newton is None:
-            n_newton = 1 if m_encoding == 'log' else 2
+            n_newton = 1 if m_encoding == 'log' and not self.p_dependent_m_noise else 2
+        if n_nodes_rot is None:
+            n_nodes_rot = 12 if self.p_dependent_m_noise else 8
         self.n_nodes_rot, self.n_newton = n_nodes_rot, n_newton
         self.n_nodes_m_inner = n_nodes_m_inner
         super().__init__(paradigm)
@@ -670,6 +998,11 @@ class WillingnessToPayModel(BaseModel):
             # dots; median 3, mostly 0.7-6
             pars['m_code_offset'] = {'mu_intercept': inverse_softplus_np(3.0),
                                      'sigma_intercept': 1.5, 'transform': 'softplus'}
+        if self.fit_m_noise_p_exponent:
+            # kappa = 0: payoff noise independent of p; > 0: noisier payoffs at low p
+            pars['m_noise_p_exponent'] = {'mu_intercept': 0.0, 'sigma_intercept': 1.0,
+                                          'cauchy_sigma_intercept': 0.5,
+                                          'transform': 'identity'}
         if self.fit_motor_noise:
             pars['sigma_motor'] = {'mu_intercept': inverse_softplus_np(0.2), 'sigma_intercept': 0.5,
                                    'transform': 'softplus'}
@@ -687,6 +1020,11 @@ class WillingnessToPayModel(BaseModel):
             # log-WTP units; prior centre w = 0.3
             pars['ev_threshold'] = {'mu_intercept': np.log(0.3), 'sigma_intercept': 1.0,
                                     'cauchy_sigma_intercept': 1.0, 'transform': 'identity'}
+        if self.fit_threshold_sd:
+            # log-WTP units; median 0.3, mostly 0.1-0.7
+            pars['threshold_sd'] = {'mu_intercept': inverse_softplus_np(_EV_THRESHOLD_SD),
+                                    'sigma_intercept': 0.5, 'cauchy_sigma_intercept': 0.5,
+                                    'transform': 'softplus'}
         return pars
 
     def _p_first(self, paradigm):
@@ -748,10 +1086,21 @@ class WillingnessToPayModel(BaseModel):
         :func:`wtp_observer_quantities`. Power codes: ``(a_p, b_p, post_sd_p, a_m,
         b_m, post_sd_m, alpha, c)`` with ``x_hat_m ~ N(a_m, b_m)`` in code units and
         ``post_sd_m`` the observer's posterior SD on the code.
+        Probability-dependent payoff noise: the five log-code quantities (``a_m`` and
+        ``sd_logw`` at ``p_hat = 0.5``, i.e. for kappa = 0) followed by ``(log_m,
+        m_prior_mu, m_prior_sd, nu_m, kappa, sigma_motor)``, from which the likelihood
+        recomputes ``a_m`` and ``sd_logw`` as functions of ``x_hat_p``.
         """
         nu_p, nu_m = self._trialwise_evidence_sds(parameters, p_first, xp=xp)
         p_mu, p_sd, m_mu, m_sd = self._prior_values(parameters)
         sigma_motor = parameters['sigma_motor'] if self.fit_motor_noise else 0.0
+        if self.p_dependent_m_noise:
+            q = wtp_observer_quantities(logit_p, log_m, nu_p, nu_m, p_mu, p_sd, m_mu, m_sd,
+                                        sigma_motor, flat_p_prior=self.flat_p_prior, xp=xp)
+            kappa = (parameters['m_noise_p_exponent'] if self.fit_m_noise_p_exponent
+                     else self.m_noise_p_exponent)
+            z = 0.0 * q[3]
+            return q + tuple(v + z for v in (log_m, m_mu, m_sd, nu_m, kappa, sigma_motor))
         if self.m_encoding == 'log':
             return wtp_observer_quantities(logit_p, log_m, nu_p, nu_m, p_mu, p_sd, m_mu, m_sd,
                                            sigma_motor, flat_p_prior=self.flat_p_prior, xp=xp)
@@ -791,16 +1140,31 @@ class WillingnessToPayModel(BaseModel):
             # Gauss-Hermite average over the outer nodes (last axis)
             return pm.math.logsumexp(logw_o + t, axis=-1) - _LOG_SQRT_PI
 
-        def model_terms(a_p, b_p, post_sd_p, a_m, sd_logw):
+        pdn = self.p_dependent_m_noise
+
+        def make_payoff(log_m, m_mu, m_sd, nu_m, kappa, sigma_motor):
+            # payoff mean/SD as functions of log h(x_hat_p) (probability-dependent noise)
+            pars = (log_m, m_mu, m_sd, nu_m, kappa, sigma_motor)
+
+            def payoff(lh, slope=False):
+                pp = [v if lh.ndim == 1 else v[:, None] for v in pars]
+                return _payoff_terms_pdn(lh, *pp, slope=slope)
+            return payoff
+
+        def model_terms(a_p, b_p, post_sd_p, a_m, sd_logw, extra=()):
             x_hat = a_p[:, None] + np.sqrt(2.0) * b_p[:, None] * z_o          # (N, K)
             log_h = _log_h_pt(x_hat, post_sd_p[:, None], z_i, logw_i)
+            if pdn:
+                a_m_x, sd_x = make_payoff(*extra)(log_h)[:2]
+                return log_h + a_m_x, sd_x
             return log_h + a_m[:, None], sd_logw[:, None]
 
         def with_lapse(ll_model, p_lapse):
             return pt.logaddexp(pt.log1p(-p_lapse) + ll_model, pt.log(p_lapse) + log_lapse_density)
 
         if grid:
-            floor_model, kappa = self.floor_model, self.threshold_sd
+            floor_model, p_th_sd = self.floor_model, self.threshold_sd
+            soft_ev = self.soft_ev
             floor_lapse = self.floor_lapse
             floor_hi = float(self.grid_edges[1])
             rotated = self.quadrature == 'rotated'
@@ -826,10 +1190,12 @@ class WillingnessToPayModel(BaseModel):
                 return log_g
 
             def logp(value, a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, grid_lo, grid_hi,
-                     is_floor, p_floor, threshold, *m_code):
-                mu, sd = model_terms(a_p, b_p, post_sd_p, a_m, sd_logw)
+                     is_floor, p_floor, threshold, threshold_sd, *extra):
+                # extra: power-code (post_sd_m, alpha, c) or p-dependent payoff-noise inputs
+                mu, sd = model_terms(a_p, b_p, post_sd_p, a_m, sd_logw, extra)
                 lo, hi = grid_lo[:, None], grid_hi[:, None]
-                if floor_model == 'ev_threshold':
+                soft = (threshold, threshold_sd, is_floor > 0.5) if soft_ev else None
+                if floor_model == 'ev_threshold' and not soft_ev:
                     # opted out below the threshold: floor bin extends up to it,
                     # bins below it lose their mass (tiny gap keeps logs finite)
                     th = threshold[:, None]
@@ -839,16 +1205,21 @@ class WillingnessToPayModel(BaseModel):
                 if rotated:
                     lo, hi = lo[:, 0], hi[:, 0]
                     x_th = threshold if floor_model == 'p_threshold' else None
-                    if power:
+                    if pdn:
+                        ll_model = _rotated_log_mass_pdn(
+                            a_p, b_p, post_sd_p, make_payoff(*extra), lo, hi, lo < open_lo,
+                            hi > open_hi, z_r, np.log(w_r), z_i, logw_i, n_newton,
+                            x_threshold=x_th, soft=soft)
+                    elif power:
                         ll_model = _rotated_log_mass_code(
-                            a_p, b_p, post_sd_p, a_m, sd_logw, make_log_g(*m_code), lo, hi,
+                            a_p, b_p, post_sd_p, a_m, sd_logw, make_log_g(*extra), lo, hi,
                             lo < open_lo, hi > open_hi, z_r, np.log(w_r), z_i, logw_i,
                             n_newton, x_threshold=x_th)
                     else:
                         ll_model = _rotated_log_mass(a_p, b_p, post_sd_p, a_m, sd_logw, lo, hi,
                                                      lo < open_lo, hi > open_hi, z_r,
                                                      np.log(w_r), z_i, logw_i, n_newton,
-                                                     x_threshold=x_th)
+                                                     x_threshold=x_th, soft=soft)
                     if floor_model == 'p_threshold':
                         # hard threshold: opted out with probability P(x_hat < threshold)
                         ll_out = log_ndtr((threshold - a_p) / b_p)
@@ -856,9 +1227,15 @@ class WillingnessToPayModel(BaseModel):
                 elif floor_model == 'p_threshold':
                     mass = _log_std_normal_mass((lo - mu) / sd, (hi - mu) / sd)
                     x_hat = a_p[:, None] + np.sqrt(2.0) * b_p[:, None] * z_o
-                    z = (x_hat - threshold[:, None]) / kappa
+                    z = (x_hat - threshold[:, None]) / p_th_sd
                     ll_in = mix(log_ndtr(z) + mass)
                     ll_out = mix(log_ndtr(-z))
+                    ll_model = pt.switch(is_floor > 0.5, pt.logaddexp(ll_in, ll_out), ll_in)
+                elif soft_ev:
+                    # per outer node log w ~ N(mu, sd): standardise and use the line rule
+                    v_th, tau = (threshold[:, None] - mu) / sd, threshold_sd[:, None] / sd
+                    ll_in = mix(_log_line_mass_soft((lo - mu) / sd, (hi - mu) / sd, v_th, tau))
+                    ll_out = mix(log_ndtr(v_th / pt.sqrt(1.0 + tau ** 2)))
                     ll_model = pt.switch(is_floor > 0.5, pt.logaddexp(ll_in, ll_out), ll_in)
                 else:
                     ll_model = mix(_log_std_normal_mass((lo - mu) / sd, (hi - mu) / sd))
@@ -873,8 +1250,8 @@ class WillingnessToPayModel(BaseModel):
             return logp
 
         def logp(value, a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, grid_lo, grid_hi,
-                 is_floor, p_floor, threshold):
-            mu, sd = model_terms(a_p, b_p, post_sd_p, a_m, sd_logw)
+                 is_floor, p_floor, threshold, threshold_sd, *extra):
+            mu, sd = model_terms(a_p, b_p, post_sd_p, a_m, sd_logw, extra)
             y = value[:, None]
             dens = pm.logp(pm.Normal.dist(mu, sd), y)
             left = log_ndtr((log_lo - mu) / sd)
@@ -893,38 +1270,57 @@ class WillingnessToPayModel(BaseModel):
         grid = self.response_grid
 
         def random(a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, grid_lo=None, grid_hi=None,
-                   is_floor=None, p_floor=0.0, threshold=0.0, *m_code, rng=None, size=None):
+                   is_floor=None, p_floor=0.0, threshold=0.0, threshold_sd=0.0, *extra,
+                   rng=None, size=None):
             return self._simulate_trials(a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse,
-                                         p_floor, threshold, m_code=m_code or None,
-                                         rng=rng, size=size)
+                                         p_floor, threshold, threshold_sd,
+                                         extra=extra or None, rng=rng, size=size)
 
         return random
 
     def _simulate_trials(self, a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, p_floor=0.0,
-                         threshold=0.0, m_code=None, rng=None, size=None):
+                         threshold=0.0, threshold_sd=0.0, extra=None, rng=None, size=None):
         """Simulated log-WTP (on the grid when there is one).
 
-        Power codes: ``sd_logw`` is ``b_m`` and ``m_code = (post_sd_m, alpha, c)``."""
+        Power codes: ``sd_logw`` is ``b_m`` and ``extra = (post_sd_m, alpha, c)``.
+        Probability-dependent payoff noise: ``extra = (log_m, m_prior_mu, m_prior_sd,
+        nu_m, kappa, sigma_motor)``; the payoff measurement ``r_m`` is drawn with the
+        SD set by the perceived probability of the same trial."""
         rng = np.random.default_rng(rng)
         log_lo, log_hi = self.log_response_range
-        if self.response_grid is None:
+        pdn = self.p_dependent_m_noise
+        if self.response_grid is None and not pdn:
             return simulate_log_wtp(a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse,
                                     log_lo, log_hi, rng=rng, size=size)
-        m_code = () if m_code is None else tuple(m_code)
+        extra = () if extra is None else tuple(extra)
         args = np.broadcast_arrays(*[np.asarray(v, dtype=float) for v in
                                      (a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, p_floor,
-                                      threshold) + m_code])
+                                      threshold, threshold_sd) + extra])
         shape = args[0].shape if size is None else tuple(np.atleast_1d(size))
         args = [np.broadcast_to(v, shape) for v in args]
-        a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, p_floor, threshold = args[:8]
+        a_p, b_p, post_sd_p, a_m, sd_logw, p_lapse, p_floor, threshold, threshold_sd = args[:9]
         x_hat_p = rng.normal(a_p, b_p)
-        if m_code:
-            post_sd_m, alpha, offset = args[8:]
+        log_h = _log_h_np(x_hat_p, post_sd_p)
+        if pdn:
+            log_m, m_mu, m_sd, nu_m, kappa, sigma_motor = args[9:]
+            with np.errstate(over='ignore'):
+                _, _, beta, log_nu = _payoff_terms_pdn(log_h, log_m, m_mu, m_sd, nu_m, kappa,
+                                                       sigma_motor, xp=np)
+                nu_eff = np.exp(log_nu)
+            r_m = rng.normal(log_m, nu_eff)
+            x_hat_m = beta * r_m + (1 - beta) * m_mu
+            logw = (log_h + x_hat_m + 0.5 * beta * nu_eff ** 2
+                    + rng.normal(0.0, 1.0, shape) * sigma_motor)
+        elif extra:
+            post_sd_m, alpha, offset = args[9:]
             x_hat_m = rng.normal(a_m, sd_logw)
-            logw = _log_h_np(x_hat_p, post_sd_p) + _log_g_np(
-                x_hat_m, post_sd_m, alpha, offset, *self.m_design_range)
+            logw = log_h + _log_g_np(x_hat_m, post_sd_m, alpha, offset, *self.m_design_range)
         else:
-            logw = _log_h_np(x_hat_p, post_sd_p) + rng.normal(a_m, sd_logw)
+            logw = log_h + rng.normal(a_m, sd_logw)
+        if self.response_grid is None:
+            lapse = rng.uniform(size=shape) < p_lapse
+            logw = np.where(lapse, log_lo + (log_hi - log_lo) * rng.uniform(size=shape), logw)
+            return np.clip(logw, log_lo, log_hi)
         ix = snap_to_grid(logw, self.response_grid)
         if self.floor_model == 'p_threshold':
             if self.threshold_sd > 0:
@@ -933,7 +1329,13 @@ class WillingnessToPayModel(BaseModel):
                 opt_in = x_hat_p >= threshold
             ix = np.where(opt_in, ix, 0)
         elif self.floor_model == 'ev_threshold':
-            ix = np.where(logw >= threshold, ix, 0)
+            if self.soft_ev:
+                with np.errstate(divide='ignore'):
+                    p_in = _ndtr_np((logw - threshold) / threshold_sd)
+                opt_in = rng.uniform(size=shape) < p_in
+            else:
+                opt_in = logw >= threshold
+            ix = np.where(opt_in, ix, 0)
         u = rng.uniform(size=shape)
         ix = np.where(u < p_lapse, rng.integers(0, len(self.response_grid), size=shape), ix)
         if self.floor_lapse:
@@ -943,7 +1345,7 @@ class WillingnessToPayModel(BaseModel):
 
     def build_likelihood(self, parameters, save_p_choice=False):
         model = pm.Model.get_context()
-        a_p, b_p, post_sd_p, a_m, sd_logw, *m_code = self.trialwise_quantities(
+        a_p, b_p, post_sd_p, a_m, sd_logw, *extra = self.trialwise_quantities(
             model['logit_p'], model['log_m'], model['p_first'], parameters)
         n = model['logit_p'].shape[0]
         ones = pt.ones(n)
@@ -957,9 +1359,12 @@ class WillingnessToPayModel(BaseModel):
             threshold = parameters[self.floor_model]
         else:
             threshold = pt.zeros(n)
+        threshold_sd = (parameters['threshold_sd'] if self.fit_threshold_sd
+                        else self.threshold_sd)
         pm.CustomDist('ll', a_p * ones, b_p * ones, post_sd_p * ones, a_m * ones,
                       sd_logw * ones, p_lapse * ones, grid_lo, grid_hi, is_floor,
-                      p_floor * ones, threshold * ones, *[v * ones for v in m_code],
+                      p_floor * ones, threshold * ones, threshold_sd * ones,
+                      *[v * ones for v in extra],
                       logp=self._logp_fn(), random=self._random_fn(),
                       observed=model['log_wtp'])
 
@@ -989,9 +1394,10 @@ class WillingnessToPayModel(BaseModel):
         threshold = 0.0
         if self.floor_model in ('p_threshold', 'ev_threshold'):
             threshold = pars[self.floor_model]
-        q = np.broadcast_arrays(*q, p_lapse, p_floor, threshold)
-        base, m_code = q[:5] + q[-3:], q[5:-3] or None
-        out = [paradigm.assign(simulated_wtp=np.exp(self._simulate_trials(*base, m_code=m_code,
+        threshold_sd = pars['threshold_sd'] if self.fit_threshold_sd else self.threshold_sd
+        q = np.broadcast_arrays(*q, p_lapse, p_floor, threshold, threshold_sd)
+        base, extra = q[:5] + q[-4:], q[5:-4] or None
+        out = [paradigm.assign(simulated_wtp=np.exp(self._simulate_trials(*base, extra=extra,
                                                                           rng=rng)))
                for _ in range(n_samples)]
         if n_samples == 1:
