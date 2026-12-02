@@ -643,6 +643,62 @@ class TestWTPNewOptionsBuild(unittest.TestCase):
         self.assertIn('m_noise_p_exponent', WillingnessToPayModel(df, **variants[0][1]).free_parameters)
 
 
+def jittered_jax_grad_failures(df, n_points=25, seed=0, **kw):
+    """Per-subject fit: number of jittered points (U(-2, 2) on the unconstrained init)
+    where the jaxified logp or its JAX gradient (what numpyro uses) is not finite,
+    and the max relative difference between the JAX and the pytensor (C) gradient."""
+    import jax
+    jax.config.update('jax_enable_x64', True)
+    from pymc.sampling.jax import get_jaxified_graph
+    model = WillingnessToPayModel(df, response_grid=GRID, fit_lapse=True,
+                                  prior_estimate='fitted', **kw)
+    model.build_estimation_model(df, hierarchical=False)
+    m = model.estimation_model
+    ip = m.initial_point()
+    names = [v.name for v in m.value_vars]
+    fn = get_jaxified_graph(inputs=m.value_vars, outputs=[m.logp()])
+    vg = jax.jit(jax.value_and_grad(lambda *a: fn(*a)[0], argnums=tuple(range(len(names)))))
+    dlogp = m.compile_dlogp()
+    rng = np.random.default_rng(seed)
+    bad, err = 0, 0.0
+    for i in range(n_points):
+        x = [ip[k] + rng.uniform(-2, 2, size=np.shape(ip[k])) for k in names]
+        val, grad = vg(*x)
+        g = np.concatenate([np.ravel(v) for v in grad])
+        ok = np.isfinite(float(val)) and np.all(np.isfinite(g))
+        bad += not ok
+        if ok and i < 3:
+            gc = dlogp(dict(zip(names, x)))
+            err = max(err, np.abs(g - gc).max() / (1.0 + np.abs(gc).max()))
+    return bad, err
+
+
+class TestWTPJaxGradients(unittest.TestCase):
+    """Regression: pytensor's zero_grad is a ViewOp that is rewritten away before JAX
+    lowering, so jax.grad went through Newton iterates and unselected branches and
+    returned NaN gradients (finite values) -- every NUTS transition diverged."""
+
+    def test_jax_grad_finite_at_jittered_points(self):
+        rng = np.random.default_rng(11)
+        n = 150
+        df = pd.DataFrame({'subject': 1, 'trial': np.arange(n),
+                           'p': rng.choice([0.05, 0.1, 0.2, 0.35, 0.5, 0.65, 0.8, 0.95], n),
+                           'm': rng.choice(DESIGN_M, n), 'order': rng.choice(['pm', 'mp'], n),
+                           'wtp': 1.0}).set_index(['subject', 'trial'])
+        sim = WillingnessToPayModel(df, response_grid=GRID, floor_model='ev_threshold',
+                                    m_noise_p_exponent=0.8, p_lapse=0.03)
+        pars = {'p_evidence_sd_first': 1.0, 'p_evidence_sd_second': 1.2,
+                'm_evidence_sd_first': 0.3, 'm_evidence_sd_second': 0.4,
+                'ev_threshold': np.log(0.8)}
+        df['wtp'] = sim.simulate(df, pars, random_seed=1).simulated_wtp.values
+        for kw in [dict(floor_model='ev_threshold', fit_m_noise_p_exponent=True),
+                   dict(floor_model='ev_threshold'),
+                   dict(floor_model=None, fit_m_noise_p_exponent=True)]:
+            bad, err = jittered_jax_grad_failures(df, **kw)
+            self.assertEqual(bad, 0, kw)
+            self.assertLess(err, 1e-8, kw)       # JAX = implicit-function gradient
+
+
 def snap(log_w):
     from bauer.models.wtp import snap_to_grid
     return snap_to_grid(np.asarray(log_w), GRID)

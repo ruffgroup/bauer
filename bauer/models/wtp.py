@@ -116,9 +116,9 @@ low p. Parametric version, with ``kappa = m_noise_p_exponent``::
     b_m(x_hat_p) = beta_m nu_m,eff,   x_hat_m | x_hat_p ~ N(a_m, b_m)
 
 ``nu_m`` is the order-specific payoff SD at ``p_hat = 0.5``: the normalisation keeps
-its meaning (and its prior centre) whatever kappa, and centres ``log p_hat`` on the
-design (p 0.05-0.95), which decorrelates ``log nu_m`` and kappa in
-``log nu_m,eff = log nu_m - kappa (log p_hat - log 0.5)``. The observer knows its own
+its meaning (and its prior centre) whatever kappa. It should also reduce the
+trade-off between ``log nu_m`` and kappa in ``log nu_m,eff = log nu_m - kappa (log
+p_hat - log 0.5)`` (not checked). The observer knows its own
 precision and decodes with ``nu_m,eff`` (Bayes-consistent). kappa = 0 is the model
 above exactly; kappa = 1 is noise SD ~ 1/p_hat (precision ~ p_hat^2). Identity link,
 prior N(0, 1). The simulator draws ``r_m ~ N(log m, nu_m,eff)`` given the trial's
@@ -188,11 +188,62 @@ import numpy as np
 import pandas as pd
 import pymc as pm
 import pytensor.tensor as pt
-from pytensor.gradient import zero_grad
+from pytensor import config
+from pytensor.scalar.basic import UnaryScalarOp, same_out
+from pytensor.tensor.elemwise import Elemwise
 from scipy.special import logsumexp as _logsumexp_np
 
 from ..core import BaseModel, RegressionModel
 from ..utils.math import inverse_softplus_np, logit_np
+
+
+class ScalarStopGradient(UnaryScalarOp):
+    """Scalar identity with zero gradient that also stops JAX autodiff.
+
+    ``pytensor.gradient.zero_grad`` is a ``ViewOp``; the ``local_view_op`` rewrite
+    removes every ViewOp before the graph is lowered, so in a jaxified logp it
+    becomes the identity and ``jax.grad`` (numpyro, blackjax) differentiates through
+    everything it was meant to hide: Newton iterates, brackets, argmin selections and
+    unselected ``switch`` branches, giving NaN gradients with finite values. This
+    scalar op (used through Elemwise, so it fuses like any other elemwise op) has a
+    zero gradient, C code ``z = x`` and the JAX dispatch ``jax.lax.stop_gradient``.
+    """
+
+    nfunc_spec = None
+
+    def impl(self, x):
+        return x
+
+    def c_code(self, node, name, inputs, outputs, sub):
+        return f"{outputs[0]} = {inputs[0]};"
+
+    def c_code_cache_version(self):
+        return (1,)
+
+    def grad(self, inputs, output_grads):
+        return [inputs[0].zeros_like().astype(config.floatX)]
+
+
+_stop_gradient = Elemwise(ScalarStopGradient(same_out, name='stop_gradient'))
+
+
+def zero_grad(x):
+    """Identity with zero gradient, also under JAX autodiff (see :class:`ScalarStopGradient`)."""
+    return _stop_gradient(pt.as_tensor_variable(x))
+
+
+try:
+    from pytensor.link.jax.dispatch import jax_funcify
+
+    @jax_funcify.register(ScalarStopGradient)
+    def _jax_funcify_stop_gradient(op, **kwargs):
+        import jax
+
+        def stop_gradient(x):
+            return jax.lax.stop_gradient(x)
+        return stop_gradient
+except ImportError:      # pragma: no cover - JAX not installed
+    pass
 
 _LOG_SQRT_PI = 0.5 * np.log(np.pi)
 M_ENCODINGS = ('log', 'power', 'power_offset')
@@ -585,8 +636,8 @@ def _rotated_log_mass_pdn(a_p, b_p, post_sd, payoff, lo, hi, is_bottom, is_top,
        ``0.02 sd`` so that c > 0 (needed for ``x_threshold``).
     3. Window. Roots are confined to ``|v| <= v_max`` (outside it the line carries
        < 1e-10 mass); open bins end at +-v_max. Edge points farther than R from the
-       origin lie at ``|v| > sqrt(R^2 - u^2) > v_max`` for the GH nodes in use, so
-       folds out there cannot be picked up as a wrong root.
+       origin lie at ``|v| > sqrt(R^2 - u^2)``, which exceeds v_max for ``|u| < 4.66``;
+       only outer GH nodes of small weight can meet a fold that the tilt did not check.
     4. Newton (``n_newton`` steps) in the bracket [-v_max, v_max] with step clipping and
        bisection fallback, as in :func:`_rotated_log_mass_code`. The last step gives the
        implicit-function gradient; node placement carries none.
