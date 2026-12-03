@@ -4,6 +4,7 @@ import unittest
 import numpy as np
 import pandas as pd
 import pytensor.tensor as pt
+import pytest
 from scipy.special import logit, expit
 from scipy.stats import norm
 
@@ -706,3 +707,52 @@ def snap(log_w):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestWTPPdnSmoothness:
+    """The kappa likelihood must be smooth: an argmin-placed rule once jumped by log units."""
+
+    # (p, m, wtp, pars): trials where the old rule jumped (|kappa| ~ 1.5)
+    PARS_ = dict(p_evidence_sd_first=1.70, p_evidence_sd_second=1.62, m_evidence_sd_first=0.27,
+                 m_evidence_sd_second=0.30, p_prior_mu=-2.15, p_prior_sd=2.15, m_prior_mu=3.86,
+                 m_prior_sd=0.49, m_noise_p_exponent=-1.46, p_lapse=0.03, ev_threshold=-0.25,
+                 threshold_sd=1.02)
+    DF = pd.DataFrame(dict(p=[0.6, 0.15, 3 / 7, 0.1, 0.4, 4 / 7, 0.075, 0.95],
+                           m=[10., 56., 56., 14., 7., 14., 56., 7.],
+                           wtp=[0.6, 3.8, 3.6, 0.8, 0.4, 0.6, 5.2, 1.0],
+                           order=['pm', 'mp', 'pm', 'mp', 'pm', 'mp', 'pm', 'mp']))
+
+    @pytest.mark.parametrize('floor_model', [None, 'ev_threshold', 'p_threshold'])
+    @pytest.mark.parametrize('kappa', [-1.5, 1.5])
+    def test_smooth_and_exact_gradient(self, floor_model, kappa):
+        import jax
+        jax.config.update('jax_enable_x64', True)
+        from pymc.sampling.jax import get_jaxified_logp
+        model = WillingnessToPayModel(
+            self.DF, response_grid=np.round(np.arange(0.2, 60.01, 0.2), 1), fit_lapse=True,
+            prior_estimate='fitted', fit_m_noise_p_exponent=True, floor_model=floor_model,
+            **(dict(fit_threshold_sd=True) if floor_model == 'ev_threshold' else {}))
+        model.build_estimation_model(self.DF, hierarchical=False)
+        pm_ = model.estimation_model
+        names = [v.name for v in pm_.value_vars]
+        f = get_jaxified_logp(pm_, negative_logp=False)
+        fun = jax.jit(lambda x: f([x[i] for i in range(len(names))]))
+        ip = pm_.initial_point()
+        x0 = np.array([float(ip[n]) for n in names])
+        for n, v in self.PARS_.items():
+            if n in names:
+                x0[names.index(n)] = v
+            elif n + '_untransformed' in names:
+                x0[names.index(n + '_untransformed')] = (np.log(v / (1 - v)) if n == 'p_lapse'
+                                                         else np.log(np.expm1(v)))
+        j = names.index('m_noise_p_exponent')
+        grid = kappa + np.linspace(-0.1, 0.1, 401)
+        vals = np.array([float(fun(jax.numpy.asarray(np.where(np.arange(len(x0)) == j, k, x0))))
+                         for k in grid])
+        assert np.abs(np.diff(vals, 2)).max() < 1e-3       # no jumps (old rule: > 1)
+        x0[j] = kappa
+        g = np.array(jax.grad(fun)(jax.numpy.asarray(x0)))
+        for i in range(len(x0)):
+            e = np.zeros(len(x0)); e[i] = 1e-5
+            fd = (float(fun(x0 + e)) - float(fun(x0 - e))) / 2e-5
+            np.testing.assert_allclose(g[i], fd, atol=2e-3, rtol=1e-3, err_msg=names[i])
